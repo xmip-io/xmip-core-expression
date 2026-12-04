@@ -3,7 +3,7 @@ name = "xmip-core-expression"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-repository = "https://github.com/IlleNilsson/xmip-core-expression"
+repository = "https://github.com/xmip-io/xmip-core-expression"
 description = "Xmip's one expression language: the grammar a Subscription's filter, a Transform's conditions and a Work Process's decisions are written in, compiled once into a tree and decided from it."
 publish.workspace = true
 
