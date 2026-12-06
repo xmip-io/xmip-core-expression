@@ -1,9 +1,9 @@
 # xmip-core-expression
 
 Xmip's one expression language (ADR-0066 clause 2): the grammar a
-Subscription's filter, a Transform's conditions and a Work Process's
-decisions are written in, and what a Work Process keeps of its own is
-computed in. A capability of its own, never a technology: routing forming a
+Subscription's filter and a Work Process's decisions are written in, and a
+Transform's conditions are to be, and what a Work Process keeps of its own
+is computed in. A capability of its own, never a technology: routing forming a
 Subscription uses it directly, and so do the Work Processes, the designer's
 rows and the runtime, while it uses path (ADR-0066, amendment 2026-11-28;
 the owner, 2026-11-28: *Expression is expression, used by routing forming a
@@ -13,14 +13,15 @@ subscription*). Who depends on it is `architecture.toml`'s to say.
 MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'
 ```
 
-Shaped like SQL's WHERE clause and deliberately small: names bare with
+Shaped like the WHERE clause of SQL (Structured Query Language) and
+deliberately small: names bare with
 their source's prefix, or in double quotes; text in single quotes, a quote
 doubled; 64-bit integers and `true`/`false`, no decimals; `=`, `<>` (`!=`
 reads as it, `==` is refused), `<`, `<=`, `>`, `>=`, `[not] like` (with SQL's
 `escape 'c'`; `Condition::starts_with` writes a prefix that matches only as
 written), `[not] in (…)`, `exists` (and `is [not] null`), `and`, `or`,
 `not`; `||`, `+ - * /` and `coalesce`. No loops, no functions of the user's
-own, no I/O.
+own, no input or output.
 
 `Expression::parse` parses once and checks every part's kind — a name takes
 the kind of what it meets, so `Amount > 1000` reads Amount as an integer —
