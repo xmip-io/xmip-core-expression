@@ -58,8 +58,8 @@ pub(crate) fn read<'a>(operand: &'a Operand, names: &'a dyn Names) -> Result<Rea
             operator: Operator::Concat,
             right,
         } => {
-            let mut joined = read(left, names)?.text().into_owned();
-            joined.push_str(&read(right, names)?.text());
+            let mut joined = read(left, names)?.into_text().into_owned();
+            joined.push_str(&read(right, names)?.into_text());
             Ok(Reading::Text(Cow::Owned(joined)))
         }
         Operand::Binary {
@@ -107,6 +107,10 @@ fn arithmetic<'a>(
 
 impl<'a> Reading<'a> {
     /// Read as an integer; a name's text that is not one is unknown, said.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a ParseIntError says the text is no integer in range, as the reason does"
+    )]
     pub(crate) fn integer(&self) -> Result<i64, Unknown> {
         match self {
             Self::Integer(number) => Ok(*number),
@@ -137,6 +141,15 @@ impl<'a> Reading<'a> {
         }
     }
 
+    /// Read as text, as [`Self::text`] does, the reading given up: text it
+    /// already owns is moved, never copied.
+    pub(crate) fn into_text(self) -> Cow<'a, str> {
+        match self {
+            Self::Text(text) => text,
+            other => other.text(),
+        }
+    }
+
     /// As an explanation shows it: text quoted, the rest as written.
     pub(crate) fn show(&self) -> String {
         match self {
@@ -161,7 +174,7 @@ impl<'a> Reading<'a> {
             }
             (left @ Raw { .. }, Boolean(right)) => Settled::Boolean(left.boolean()?, right),
             (left @ (Raw { .. } | Text(_)), right @ (Raw { .. } | Text(_))) => {
-                Settled::Text(left.text(), right.text())
+                Settled::Text(left.into_text(), right.into_text())
             }
             (left, right) => {
                 return Err(format!(
@@ -305,6 +318,10 @@ mod tests {
         ]))
     }
 
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "a value that does not parse fails the test; the Result is the reading's"
+    )]
     fn value(text: &str) -> Result<String, Unknown> {
         let parsed = operand(text).expect("the value should parse");
         let names = names();

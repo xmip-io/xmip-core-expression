@@ -34,7 +34,7 @@ enum Parsed {
 /// # Errors
 /// The text does not lex, does not follow the grammar, or puts a value
 /// where a condition belongs or the reverse, said in a sentence.
-pub fn condition(text: &str) -> Result<Condition, ContractError> {
+pub(crate) fn condition(text: &str) -> Result<Condition, ContractError> {
     let parsed = whole(text, |cursor| {
         if cursor.peek().is_none() {
             return Err(error(
@@ -288,6 +288,10 @@ fn unary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
     Ok(Parsed::Operand(Operand::Negate(Box::new(inner))))
 }
 
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says the digits are past the integer, as the refusal does"
+)]
 fn primary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
     let literal = |value| Ok(Parsed::Operand(Operand::Literal(value)));
     match cursor.take() {

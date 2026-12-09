@@ -63,7 +63,7 @@ impl Computed {
     /// its reason.
     pub fn compute(&self, names: &dyn Names) -> Result<String, ContractError> {
         reading::read(&self.operand, names)
-            .map(|reading| reading.text().into_owned())
+            .map(|reading| reading.into_text().into_owned())
             .map_err(ContractError::new)
     }
 }

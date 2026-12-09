@@ -59,7 +59,7 @@ impl Kind {
 /// Two parts whose kinds cannot meet, arithmetic on what is not an integer,
 /// `like` on what is not text, or an order asked of booleans — each said
 /// with the part it is about.
-pub fn check(condition: &Condition) -> Result<(), ContractError> {
+pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().try_for_each(check),
         Condition::Not(inner) => check(inner),
@@ -106,7 +106,7 @@ pub fn check(condition: &Condition) -> Result<(), ContractError> {
 ///
 /// # Errors
 /// As [`check`], for the parts of a value.
-pub fn value(operand: &Operand) -> Result<(), ContractError> {
+pub(crate) fn value(operand: &Operand) -> Result<(), ContractError> {
     kind(operand).map(|_| ())
 }
 
@@ -173,6 +173,10 @@ mod tests {
     use super::*;
     use crate::parser;
 
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "a condition that does not parse fails the test; the Result is the check's"
+    )]
     fn checked(text: &str) -> Result<(), String> {
         let condition = parser::condition(text).expect("the condition should parse");
         check(&condition).map_err(|refused| refused.message)

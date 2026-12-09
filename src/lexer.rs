@@ -16,7 +16,7 @@ use contract::ContractError;
 
 /// One token of an expression.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Token {
+pub(crate) enum Token {
     /// A bare word: a keyword (`and`, `or`, `not`, `in`, `like`, `is`,
     /// `null`, `exists`, `true`, `false`, `coalesce`, in any case) or a name.
     Word(String),
@@ -79,7 +79,7 @@ pub(crate) const JOINERS: [char; 4] = ['.', ':', '/', '-'];
 /// # Errors
 /// A character that begins no token, an unterminated quote, a decimal, a
 /// number too large, or `==` and `!` alone, each named with its offset.
-pub fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
+pub(crate) fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
     let mut reader = CharReader::new(expression);
     let mut tokens = Vec::new();
     while let Some(first) = reader.peek() {
@@ -203,6 +203,10 @@ fn name(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
 
 /// Digits; a point after them is a decimal, which an expression does not
 /// have.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "digits fail to parse only past the integer, which the refusal says"
+)]
 fn number(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
     let at = reader.offset();
     let digits = reader.take_while(|character| character.is_ascii_digit());

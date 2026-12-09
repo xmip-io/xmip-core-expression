@@ -66,6 +66,10 @@ impl Value {
     /// # Errors
     /// The kind is not one of [`KINDS`], or the text does not read as it —
     /// said as a sentence naming `what`.
+    #[expect(
+        clippy::map_err_ignore,
+        reason = "a ParseIntError says the text is no integer in range, as the sentence does"
+    )]
     pub fn read(what: &str, raw: &str, kind: &str) -> Result<Self, String> {
         match kind {
             TEXT => Ok(Self::Text(raw.to_string())),
