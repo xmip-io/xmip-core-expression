@@ -9,7 +9,8 @@
 
 use std::fmt;
 
-use super::operand::{Operand, write_list};
+use super::lexer::Quoted;
+use super::operand::{Listed, Operand};
 use super::value::Value;
 
 /// A condition, parsed once.
@@ -239,14 +240,17 @@ impl fmt::Display for Condition {
             } => {
                 write!(f, "{value} {} {pattern}", self.operator().unwrap_or(LIKE))?;
                 match escape {
-                    Some(escape) => write!(f, " {ESCAPE_WORD} {}", Value::Text(escape.to_string())),
+                    Some(escape) => {
+                        let mut character = [0; 4];
+                        let escape = Quoted(escape.encode_utf8(&mut character), '\'');
+                        write!(f, " {ESCAPE_WORD} {escape}")
+                    }
                     None => Ok(()),
                 }
             }
             Self::In { value, list, .. } => {
-                write!(f, "{value} {} (", self.operator().unwrap_or(IN))?;
-                write_list(f, list)?;
-                f.write_str(")")
+                let operator = self.operator().unwrap_or(IN);
+                write!(f, "{value} {operator} ({})", Listed(list))
             }
             Self::Exists(value) => write!(f, "{EXISTS} {value}"),
         }

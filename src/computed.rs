@@ -61,8 +61,10 @@ impl Computed {
     /// The value is *unknown*: a name with no value, text that does not
     /// read as the kind asked, a division by zero or an overflow, each with
     /// its reason.
-    pub fn compute(&self, names: &dyn Names) -> Result<String, String> {
-        reading::read(&self.operand, names).map(|reading| reading.text().into_owned())
+    pub fn compute(&self, names: &dyn Names) -> Result<String, ContractError> {
+        reading::read(&self.operand, names)
+            .map(|reading| reading.text().into_owned())
+            .map_err(ContractError::new)
     }
 }
 
@@ -96,20 +98,23 @@ mod tests {
         }
     }
 
+    const COMPILED: &str = "the value should compile";
+    const KNOWN: &str = "the value should be known";
+
     #[test]
     fn a_value_is_computed_from_names_as_the_kind_it_meets() {
         let names = Map(BTreeMap::from([("Delivered", "3"), ("Quantity", "2")]));
-        let counted = Computed::parse("coalesce(Delivered, 0) + Quantity").expect("compiles");
-        assert_eq!(counted.compute(&names), Ok("5".to_string()));
+        let counted = Computed::parse("coalesce(Delivered, 0) + Quantity").expect(COMPILED);
+        assert_eq!(counted.compute(&names).expect(KNOWN), "5");
         assert_eq!(counted.names(), ["Delivered", "Quantity"]);
         assert_eq!(counted.text(), "coalesce(Delivered, 0) + Quantity");
-        let started = Computed::parse("coalesce(Accepted, 0)").expect("compiles");
-        assert_eq!(started.compute(&Map(BTreeMap::new())), Ok("0".to_string()));
-        let joined = Computed::parse("'order ' || Quantity").expect("compiles");
-        assert_eq!(joined.compute(&names), Ok("order 2".to_string()));
+        let started = Computed::parse("coalesce(Accepted, 0)").expect(COMPILED);
+        assert_eq!(started.compute(&Map(BTreeMap::new())).expect(KNOWN), "0");
+        let joined = Computed::parse("'order ' || Quantity").expect(COMPILED);
+        assert_eq!(joined.compute(&names).expect(KNOWN), "order 2");
         assert_eq!(
-            Computed::parse("Delivered+Quantity").expect("compiles"),
-            Computed::parse("Delivered + Quantity").expect("compiles"),
+            Computed::parse("Delivered+Quantity").expect(COMPILED),
+            Computed::parse("Delivered + Quantity").expect(COMPILED),
             "compared by the tree, however spaced"
         );
     }
@@ -117,10 +122,13 @@ mod tests {
     #[test]
     fn a_value_that_cannot_be_known_says_why_and_a_condition_is_no_value() {
         let names = Map(BTreeMap::from([("Delivered", "three")]));
-        let counted = Computed::parse("Delivered + 1").expect("compiles");
+        let counted = Computed::parse("Delivered + 1").expect(COMPILED);
         assert_eq!(
-            counted.compute(&names),
-            Err("Delivered is 'three', which is not an integer".to_string())
+            counted
+                .compute(&names)
+                .expect_err("words should not be added to")
+                .message,
+            "Delivered is 'three', which is not an integer"
         );
         assert!(
             Computed::parse("Delivered + 'x'").is_err(),

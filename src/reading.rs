@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::Names;
+use super::lexer::Quoted;
 use super::operand::{Operand, Operator};
 use super::value::{Value, boolean};
 
@@ -192,8 +193,9 @@ impl Settled<'_> {
     }
 }
 
+/// `text` as a text literal shows it.
 fn quoted(text: &str) -> String {
-    Value::Text(text.to_string()).show()
+    Quoted(text, '\'').to_string()
 }
 
 /// One piece of a `like` pattern.
@@ -224,10 +226,12 @@ pub(crate) fn pieces(pattern: &str, escape: Option<char>) -> Result<Vec<Piece>, 
                     Piece::Itself(next)
                 }
                 _ => {
+                    let mut character = [0; 4];
+                    let found = Quoted(found.encode_utf8(&mut character), '\'');
+                    let pattern = Quoted(pattern, '\'');
                     return Err(format!(
-                        "{} escapes nothing where it stands in {}: it escapes %, _ or itself",
-                        quoted(&found.to_string()),
-                        quoted(pattern)
+                        "{found} escapes nothing where it stands in {pattern}: it escapes %, _ \
+                         or itself"
                     ));
                 }
             },
@@ -302,7 +306,7 @@ mod tests {
     }
 
     fn value(text: &str) -> Result<String, Unknown> {
-        let parsed = operand(text).expect("parses");
+        let parsed = operand(text).expect("the value should parse");
         let names = names();
         read(&parsed, &names).map(|reading| reading.show())
     }
@@ -342,15 +346,13 @@ mod tests {
             name: "Amount",
             text: " 0012 ",
         };
-        assert_eq!(
-            amount()
-                .settle(Reading::Integer(12))
-                .expect("reads")
-                .shown()
-                .0,
-            "12"
-        );
-        let as_text = amount().settle(Reading::Text("x".into())).expect("reads");
+        let as_integer = amount()
+            .settle(Reading::Integer(12))
+            .expect("digits should read as an integer");
+        assert_eq!(as_integer.shown().0, "12");
+        let as_text = amount()
+            .settle(Reading::Text("x".into()))
+            .expect("a name's text should read as text");
         assert_eq!(as_text.shown().0, "' 0012 '");
         assert!(amount().settle(Reading::Boolean(true)).is_err());
         assert!(
@@ -402,7 +404,8 @@ mod tests {
             );
         }
         assert_eq!(like("a!_b", "a!!!_b", Some('!')), Ok(true));
-        let refused = like("ab", r"a\b", Some('\\')).expect_err("escapes nothing");
+        let refused = like("ab", r"a\b", Some('\\'))
+            .expect_err("an escape before a letter should be refused");
         assert_eq!(
             refused,
             r"'\' escapes nothing where it stands in 'a\b': it escapes %, _ or itself"

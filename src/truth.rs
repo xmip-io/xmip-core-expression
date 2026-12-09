@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 
 use super::Names;
 use super::condition::{Comparison, Condition};
-use super::operand::Operand;
+use super::operand::{Listed, Operand};
 use super::reading::{Settled, like, read};
 
 /// What a condition decided, with the reason when it did not hold.
@@ -229,11 +229,10 @@ fn within(
         return Truth::False(String::new());
     }
     let word = if negated { "in" } else { "not in" };
-    let list: Vec<String> = list.iter().map(ToString::to_string).collect();
     Truth::False(format!(
         "{value} is {}, which is {word} ({})",
         reading.show(),
-        list.join(", ")
+        Listed(list)
     ))
 }
 
@@ -266,7 +265,9 @@ mod tests {
     }
 
     fn truth(text: &str) -> Truth {
-        condition(text).expect("parses").evaluate(&orders())
+        condition(text)
+            .expect("the condition should parse")
+            .evaluate(&orders())
     }
 
     #[test]

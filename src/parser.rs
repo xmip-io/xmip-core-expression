@@ -35,15 +35,14 @@ enum Parsed {
 /// The text does not lex, does not follow the grammar, or puts a value
 /// where a condition belongs or the reverse, said in a sentence.
 pub fn condition(text: &str) -> Result<Condition, ContractError> {
-    let tokens = tokenize(text)?;
-    if tokens.is_empty() {
-        return Err(error(
-            "an expression needs a condition; `true` takes everything",
-        ));
-    }
-    let mut cursor = Cursor::new("expression", &tokens);
-    let parsed = disjunction(&mut cursor)?;
-    finished(&cursor)?;
+    let parsed = whole(text, |cursor| {
+        if cursor.peek().is_none() {
+            return Err(error(
+                "an expression needs a condition; `true` takes everything",
+            ));
+        }
+        disjunction(cursor)
+    })?;
     into_condition(parsed)
 }
 
@@ -52,11 +51,7 @@ pub fn condition(text: &str) -> Result<Condition, ContractError> {
 /// # Errors
 /// As [`condition`], for a value.
 pub fn operand(text: &str) -> Result<Operand, ContractError> {
-    let tokens = tokenize(text)?;
-    let mut cursor = Cursor::new("expression", &tokens);
-    let parsed = concatenation(&mut cursor)?;
-    finished(&cursor)?;
-    into_operand(parsed)
+    into_operand(whole(text, concatenation)?)
 }
 
 /// Parse `text` as values separated by commas, the list an `in` holds.
@@ -64,11 +59,7 @@ pub fn operand(text: &str) -> Result<Operand, ContractError> {
 /// # Errors
 /// As [`condition`], for each value.
 pub fn operands(text: &str) -> Result<Vec<Operand>, ContractError> {
-    let tokens = tokenize(text)?;
-    let mut cursor = Cursor::new("expression", &tokens);
-    let list = list(&mut cursor)?;
-    finished(&cursor)?;
-    Ok(list)
+    whole(text, list)
 }
 
 /// Parse `text` as a `like`'s pattern and its escape, `'a\_b%' escape
@@ -77,11 +68,19 @@ pub fn operands(text: &str) -> Result<Vec<Operand>, ContractError> {
 /// # Errors
 /// As [`condition`], or the escape is not one character in single quotes.
 pub fn pattern(text: &str) -> Result<(Operand, Option<char>), ContractError> {
+    whole(text, escaped_pattern)
+}
+
+/// `text` read by `read`, which must take every token it lexes to.
+fn whole<T>(
+    text: &str,
+    read: impl FnOnce(&mut Tokens<'_>) -> Result<T, ContractError>,
+) -> Result<T, ContractError> {
     let tokens = tokenize(text)?;
     let mut cursor = Cursor::new("expression", &tokens);
-    let pattern = escaped_pattern(&mut cursor)?;
+    let read = read(&mut cursor)?;
     finished(&cursor)?;
-    Ok(pattern)
+    Ok(read)
 }
 
 /// A `like`'s pattern, and the character after `escape` where the word
@@ -93,23 +92,16 @@ fn escaped_pattern(cursor: &mut Tokens<'_>) -> Result<(Operand, Option<char>), C
         return Ok((pattern, None));
     }
     cursor.advance(1);
-    let mut characters = match cursor.peek() {
-        Some(Token::Text(text)) => text.chars(),
-        _ => {
-            return Err(error(
-                "escape is followed by one character in single quotes",
-            ));
+    let escape = match cursor.peek() {
+        Some(Token::Text(text)) => {
+            let mut characters = text.chars();
+            characters.next().filter(|_| characters.next().is_none())
         }
-    };
-    match (characters.next(), characters.next()) {
-        (Some(escape), None) => {
-            cursor.advance(1);
-            Ok((pattern, Some(escape)))
-        }
-        _ => Err(error(
-            "escape is followed by one character in single quotes",
-        )),
+        _ => None,
     }
+    .ok_or_else(|| error("escape is followed by one character in single quotes"))?;
+    cursor.advance(1);
+    Ok((pattern, Some(escape)))
 }
 
 fn finished(cursor: &Tokens<'_>) -> Result<(), ContractError> {
@@ -211,8 +203,8 @@ fn null_test(cursor: &mut Tokens<'_>, value: Operand) -> Result<Condition, Contr
     }
     if !keyword(cursor, "null") {
         return Err(error(format!(
-            "is is followed by null or not null, not {:?}",
-            cursor.peek()
+            "is is followed by null or not null, not {}",
+            found(cursor.peek())
         )));
     }
     cursor.advance(1);
@@ -397,19 +389,23 @@ mod tests {
     use super::*;
     use std::assert_matches;
 
+    const PARSED: &str = "the condition should parse";
+
     fn parsed(text: &str) -> String {
-        condition(text).expect("parses").to_string()
+        condition(text).expect(PARSED).to_string()
     }
 
     fn refused(text: &str) -> String {
-        condition(text).expect_err("refused").message
+        condition(text)
+            .expect_err("what the grammar does not have should be refused")
+            .message
     }
 
     #[test]
     fn the_research_filter_reads_and_prints_back_as_written() {
         let filter =
             "MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'";
-        let read = condition(filter).expect("parses");
+        let read = condition(filter).expect(PARSED);
         let Condition::All(parts) = &read else {
             panic!("an and at the top: {read:?}");
         };
@@ -443,9 +439,9 @@ mod tests {
 
     #[test]
     fn a_group_in_parentheses_stays_a_group_and_a_chain_is_one() {
-        let nested = condition("a = 1 and (b = 2 and c = 3)").expect("parses");
+        let nested = condition("a = 1 and (b = 2 and c = 3)").expect(PARSED);
         assert_matches!(&nested, Condition::All(parts) if parts.len() == 2);
-        let flat = condition("a = 1 and b = 2 and c = 3").expect("parses");
+        let flat = condition("a = 1 and b = 2 and c = 3").expect(PARSED);
         assert_matches!(&flat, Condition::All(parts) if parts.len() == 3);
         assert_eq!(nested.to_string(), "a = 1 and (b = 2 and c = 3)");
     }
@@ -488,7 +484,8 @@ mod tests {
         assert!(refused("a = 1 b = 2").contains("unexpected 'b'"));
         assert!(refused("(a = 1").contains("expected ')'"));
         assert!(refused("a = null").contains("null is not a value"));
-        assert!(refused("a is 1").contains("null or not null"));
+        assert!(refused("a is 1").ends_with("null or not null, not 1"));
+        assert!(refused("a is").ends_with("null or not null, not the end"));
         assert!(refused("a not = 1").contains("like or in"));
         assert!(refused("a in 1").contains("expected '('"));
         assert!(refused("and = 1").contains("found 'and'"));
@@ -499,9 +496,10 @@ mod tests {
 
     #[test]
     fn a_value_and_a_list_parse_on_their_own() {
-        assert_eq!(operand("a || 'x'").expect("value").to_string(), "a || 'x'");
+        let value = operand("a || 'x'").expect("a value should parse");
+        assert_eq!(value.to_string(), "a || 'x'");
         assert!(operand("a = 1").is_err());
-        let list = operands("'EU', 'US'").expect("list");
+        let list = operands("'EU', 'US'").expect("a list should parse");
         assert_eq!(list.len(), 2);
         assert!(operands("").is_err());
     }

@@ -9,6 +9,8 @@
 
 use std::fmt;
 
+use super::lexer::Quoted;
+
 /// A literal: text, a whole number or a truth.
 ///
 /// Three kinds deliberately. Decimal is absent until a Contract needs one,
@@ -100,7 +102,7 @@ pub(crate) fn boolean(text: &str) -> Option<bool> {
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Text(text) => write!(f, "'{}'", text.replace('\'', "''")),
+            Self::Text(text) => write!(f, "{}", Quoted(text, '\'')),
             Self::Integer(number) => write!(f, "{number}"),
             Self::Boolean(flag) => write!(f, "{flag}"),
         }
@@ -121,10 +123,9 @@ mod tests {
         assert_eq!(values[0].show(), "'O''Brien'");
         assert_eq!(values[1].show(), "-12");
         for value in values {
-            assert_eq!(
-                Value::read("A", &value.raw(), value.kind()).expect("reads"),
-                value
-            );
+            let read = Value::read("A", &value.raw(), value.kind())
+                .expect("a value's raw text should read back as its kind");
+            assert_eq!(read, value);
         }
         assert_eq!(KINDS, ["text", "integer", "boolean"]);
     }
@@ -132,7 +133,8 @@ mod tests {
     #[test]
     fn a_row_that_does_not_read_as_its_kind_is_refused_in_words() {
         assert_eq!(
-            Value::read("Amount", "about ten", "integer").expect_err("no"),
+            Value::read("Amount", "about ten", "integer")
+                .expect_err("words should not read as an integer"),
             "Amount compares with 'about ten', which is not an integer"
         );
         assert!(Value::read("Urgent", "yes", "boolean").is_err());

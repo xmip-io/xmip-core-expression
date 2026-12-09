@@ -174,7 +174,8 @@ mod tests {
     use crate::parser;
 
     fn checked(text: &str) -> Result<(), String> {
-        check(&parser::condition(text).expect("parses")).map_err(|refused| refused.message)
+        let condition = parser::condition(text).expect("the condition should parse");
+        check(&condition).map_err(|refused| refused.message)
     }
 
     #[test]
@@ -203,19 +204,19 @@ mod tests {
         );
         assert!(
             checked("Amount + 'x' > 1")
-                .expect_err("text")
+                .expect_err("arithmetic on text should be refused")
                 .contains("arithmetic")
         );
         assert!(checked("-'x' = A").is_err());
         assert!(checked("A || B + 1 = 1").is_err());
         assert!(
             checked("Urgent > true")
-                .expect_err("order")
+                .expect_err("an order of booleans should be refused")
                 .contains("no order")
         );
         assert!(
             checked("A like 1")
-                .expect_err("like")
+                .expect_err("like over an integer should be refused")
                 .contains("like reads text")
         );
         assert!(checked("A in ('x', 1)").is_err());
