@@ -199,9 +199,11 @@ mod tests {
     const RESEARCH: &str =
         "MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'";
 
+    const COMPILED: &str = "the expression should compile";
+
     #[test]
     fn an_expression_keeps_its_text_and_compares_by_its_tree() {
-        let spaced = Expression::parse("MessageType='Order'  AND Amount>1000").expect("parses");
+        let spaced = Expression::parse("MessageType='Order'  AND Amount>1000").expect(COMPILED);
         assert_eq!(spaced.text(), "MessageType='Order'  AND Amount>1000");
         assert_eq!(
             spaced.canonical(),
@@ -209,10 +211,10 @@ mod tests {
         );
         assert_eq!(
             spaced,
-            Expression::parse("MessageType = 'Order' and Amount > 1000").expect("parses")
+            Expression::parse("MessageType = 'Order' and Amount > 1000").expect(COMPILED)
         );
         assert_eq!(
-            Expression::parse(RESEARCH).expect("parses").names(),
+            Expression::parse(RESEARCH).expect(COMPILED).names(),
             ["Amount", "MessageType", "header:http.x-channel"]
         );
         assert_eq!(Expression::everything().text(), "true");
@@ -225,32 +227,33 @@ mod tests {
             filter: Expression,
         }
 
-        let holder: Holder = toml::from_str("filter = \"Amount>1000\"").expect("reads");
+        let holder: Holder = toml::from_str("filter = \"Amount>1000\"")
+            .expect("a document with an expression should read");
         assert_eq!(holder.filter.canonical(), "Amount > 1000");
         assert_eq!(
-            toml::to_string(&holder).expect("writes"),
+            toml::to_string(&holder).expect("a document with an expression should be written"),
             "filter = \"Amount>1000\"\n"
         );
         let refused = toml::from_str::<Holder>("filter = \"Amount > 'x' + 1\"")
-            .expect_err("arithmetic on text");
+            .expect_err("arithmetic on text should be refused");
         assert!(refused.to_string().contains("arithmetic"), "{refused}");
     }
 
     #[test]
     fn a_like_s_escape_is_read_printed_and_checked_once() {
-        let escaped = Expression::parse(r"Party LIKE 'a\_b%' ESCAPE '\'").expect("parses");
+        let escaped = Expression::parse(r"Party LIKE 'a\_b%' ESCAPE '\'").expect(COMPILED);
         assert_eq!(escaped.canonical(), r"Party like 'a\_b%' escape '\'");
         assert_eq!(
-            Expression::parse(&escaped.canonical()).expect("parses"),
+            Expression::parse(&escaped.canonical()).expect(COMPILED),
             escaped
         );
         assert_ne!(
             escaped,
-            Expression::parse(r"Party like 'a\_b%'").expect("parses")
+            Expression::parse(r"Party like 'a\_b%'").expect(COMPILED)
         );
         assert_eq!(
             Expression::parse("escape like 'a%' and escape = 'x'")
-                .expect("a name may still be escape")
+                .expect("a name should still be allowed to be escape")
                 .names(),
             ["escape"]
         );
@@ -263,7 +266,7 @@ mod tests {
             assert!(Expression::parse(refused).is_err(), "{refused}");
         }
         assert_eq!(
-            pattern(r"'a\_b%' escape '\'").expect("a row's pattern"),
+            pattern(r"'a\_b%' escape '\'").expect("a row's pattern should parse"),
             (Operand::Literal(Value::Text(r"a\_b%".into())), Some('\\'))
         );
     }
@@ -278,7 +281,7 @@ mod tests {
         }
         let starts = |prefix: &str| {
             Expression::from_condition(Condition::starts_with(Operand::Name("p".into()), prefix))
-                .expect("compiles")
+                .expect(COMPILED)
         };
         for (prefix, value, holds) in [
             ("a_b", "a_bc", true),
@@ -298,10 +301,11 @@ mod tests {
 
     #[test]
     fn a_tree_compiles_with_its_canonical_text() {
-        let condition = parser::condition(RESEARCH).expect("parses");
-        let compiled = Expression::from_condition(condition).expect("compiles");
+        const PARSED: &str = "the condition should parse";
+        let condition = parser::condition(RESEARCH).expect(PARSED);
+        let compiled = Expression::from_condition(condition).expect(COMPILED);
         assert_eq!(compiled.text(), RESEARCH);
-        let wrong = parser::condition("1 = 'x'").expect("parses");
+        let wrong = parser::condition("1 = 'x'").expect(PARSED);
         assert!(Expression::from_condition(wrong).is_err());
     }
 }

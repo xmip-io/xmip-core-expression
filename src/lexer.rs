@@ -9,14 +9,14 @@
 //! is one name. That is why subtraction and division are written with space
 //! around them: `Amount - 1`, where `Amount-1` is a name.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use codec::char_reader::CharReader;
 use contract::ContractError;
 
 /// One token of an expression.
 #[derive(Clone, PartialEq, Eq)]
-pub enum Token {
+pub(crate) enum Token {
     /// A bare word: a keyword (`and`, `or`, `not`, `in`, `like`, `is`,
     /// `null`, `exists`, `true`, `false`, `coalesce`, in any case) or a name.
     Word(String),
@@ -71,7 +71,7 @@ impl fmt::Debug for Token {
 }
 
 /// What joins two word characters inside a bare name.
-const JOINERS: [char; 4] = ['.', ':', '/', '-'];
+pub(crate) const JOINERS: [char; 4] = ['.', ':', '/', '-'];
 
 /// Split `expression` into tokens. Whitespace is any Unicode whitespace, and
 /// a word may hold any letter.
@@ -79,7 +79,7 @@ const JOINERS: [char; 4] = ['.', ':', '/', '-'];
 /// # Errors
 /// A character that begins no token, an unterminated quote, a decimal, a
 /// number too large, or `==` and `!` alone, each named with its offset.
-pub fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
+pub(crate) fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
     let mut reader = CharReader::new(expression);
     let mut tokens = Vec::new();
     while let Some(first) = reader.peek() {
@@ -152,6 +152,26 @@ fn word<'a>(reader: &mut CharReader<'a>) -> &'a str {
     }
 }
 
+/// Text written between its quote, the quote doubled inside it: what
+/// [`quoted`] reads back.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Quoted<'a>(pub(crate) &'a str, pub(crate) char);
+
+impl fmt::Display for Quoted<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(text, quote) = *self;
+        f.write_char(quote)?;
+        for (index, piece) in text.split(quote).enumerate() {
+            if index > 0 {
+                f.write_char(quote)?;
+                f.write_char(quote)?;
+            }
+            f.write_str(piece)?;
+        }
+        f.write_char(quote)
+    }
+}
+
 /// Text between `quote`s, a doubled quote standing for one.
 fn quoted(reader: &mut CharReader<'_>, quote: char) -> Result<String, ContractError> {
     let start = reader.offset();
@@ -183,6 +203,10 @@ fn name(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
 
 /// Digits; a point after them is a decimal, which an expression does not
 /// have.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "digits fail to parse only past the integer, which the refusal says"
+)]
 fn number(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
     let at = reader.offset();
     let digits = reader.take_while(|character| character.is_ascii_digit());
@@ -208,6 +232,8 @@ pub(crate) fn error(message: impl fmt::Display) -> ContractError {
 mod tests {
     use super::*;
 
+    const LEXED: &str = "every character should begin a token";
+
     fn word_token(text: &str) -> Token {
         Token::Word(text.into())
     }
@@ -218,7 +244,7 @@ mod tests {
             "MessageType = 'O''Brien' and not Amount >= 12 or \"a b\" <> x || y \
              + 1 - 2 * 3 / 4 < 5 <= 6 > 7 != (8, 9)",
         )
-        .expect("lexes");
+        .expect(LEXED);
         assert_eq!(
             tokens,
             vec![
@@ -263,12 +289,14 @@ mod tests {
     #[test]
     fn a_joiner_between_two_word_characters_is_part_of_the_name() {
         assert_eq!(
-            tokenize("a- b.").expect_err("a point alone").message,
+            tokenize("a- b.")
+                .expect_err("a point alone should be refused")
+                .message,
             "expression: unexpected '.' at 4 in \"a- b.\""
         );
         assert_eq!(
             tokenize("header:http.x-channel content:/order/id Amount-1 Amount - 1 a -1")
-                .expect("lexes"),
+                .expect(LEXED),
             vec![
                 word_token("header:http.x-channel"),
                 word_token("content:/order/id"),
@@ -285,20 +313,20 @@ mod tests {
 
     #[test]
     fn refuses_what_begins_no_token_and_says_where() {
-        let stray = tokenize("a. b").expect_err("a point alone");
+        let stray = tokenize("a. b").expect_err("a point alone should be refused");
         assert!(stray.message.contains("'.' at 1"), "{}", stray.message);
         assert!(tokenize("'open").is_err());
         assert!(tokenize("\"open").is_err());
         assert!(tokenize("\"\" = 1").is_err());
         assert!(tokenize("a ! 1").is_err());
         assert!(tokenize("a | b").is_err());
-        let decimal = tokenize("Amount > 12.5").expect_err("a decimal");
+        let decimal = tokenize("Amount > 12.5").expect_err("a decimal should be refused");
         assert!(
             decimal.message.contains("12.5 at 9 is a decimal"),
             "{}",
             decimal.message
         );
-        let equal = tokenize("a == 1").expect_err("==");
+        let equal = tokenize("a == 1").expect_err("== should be refused");
         assert!(
             equal.message.contains("equality is '='"),
             "{}",
@@ -310,7 +338,7 @@ mod tests {
     #[test]
     fn multibyte_whitespace_and_letters_lex_without_panic() {
         let tokens =
-            tokenize("naïve\u{a0}=\u{3000}'Zoë 名前'\u{2003}and\u{a0}größer").expect("lexes");
+            tokenize("naïve\u{a0}=\u{3000}'Zoë 名前'\u{2003}and\u{a0}größer").expect(LEXED);
         assert_eq!(
             tokens,
             vec![

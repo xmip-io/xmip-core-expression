@@ -8,7 +8,7 @@
 
 use std::fmt;
 
-use super::lexer::{Token, tokenize, word_character};
+use super::lexer::{JOINERS, Quoted, Token, tokenize, word_character};
 use super::value::Value;
 
 /// A value in an expression, parsed once.
@@ -134,24 +134,25 @@ impl fmt::Display for Operand {
                 write!(f, " {} ", operator.spelling())?;
                 right.write_at(f, operator.precedence() + 1)
             }
-            Self::Coalesce(parts) => {
-                f.write_str("coalesce(")?;
-                write_list(f, parts)?;
-                f.write_str(")")
-            }
+            Self::Coalesce(parts) => write!(f, "coalesce({})", Listed(parts)),
         }
     }
 }
 
-/// Operands separated by `, `.
-pub(crate) fn write_list(f: &mut fmt::Formatter<'_>, parts: &[Operand]) -> fmt::Result {
-    for (index, part) in parts.iter().enumerate() {
-        if index > 0 {
-            f.write_str(", ")?;
+/// Operands written separated by `, `, as a list is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Listed<'a>(pub(crate) &'a [Operand]);
+
+impl fmt::Display for Listed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, part) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{part}")?;
         }
-        write!(f, "{part}")?;
+        Ok(())
     }
-    Ok(())
 }
 
 /// A name bare when it lexes back as the one word it is and is no keyword;
@@ -160,7 +161,7 @@ fn write_name(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
     if bare(name) {
         f.write_str(name)
     } else {
-        write!(f, "\"{}\"", name.replace('"', "\"\""))
+        write!(f, "{}", Quoted(name, '"'))
     }
 }
 
@@ -172,11 +173,12 @@ fn bare(name: &str) -> bool {
     starts
         && name
             .chars()
-            .all(|c| word_character(c) || ".:/-".contains(c))
+            .all(|c| word_character(c) || JOINERS.contains(&c))
         && !KEYWORDS
             .iter()
             .any(|keyword| keyword.eq_ignore_ascii_case(name))
-        && tokenize(name).is_ok_and(|tokens| tokens == [Token::Word(name.to_string())])
+        && tokenize(name)
+            .is_ok_and(|tokens| matches!(tokens.as_slice(), [Token::Word(word)] if word == name))
 }
 
 #[cfg(test)]

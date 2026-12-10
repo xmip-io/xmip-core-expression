@@ -59,7 +59,7 @@ impl Kind {
 /// Two parts whose kinds cannot meet, arithmetic on what is not an integer,
 /// `like` on what is not text, or an order asked of booleans — each said
 /// with the part it is about.
-pub fn check(condition: &Condition) -> Result<(), ContractError> {
+pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().try_for_each(check),
         Condition::Not(inner) => check(inner),
@@ -106,7 +106,7 @@ pub fn check(condition: &Condition) -> Result<(), ContractError> {
 ///
 /// # Errors
 /// As [`check`], for the parts of a value.
-pub fn value(operand: &Operand) -> Result<(), ContractError> {
+pub(crate) fn value(operand: &Operand) -> Result<(), ContractError> {
     kind(operand).map(|_| ())
 }
 
@@ -173,8 +173,13 @@ mod tests {
     use super::*;
     use crate::parser;
 
+    #[expect(
+        clippy::unwrap_in_result,
+        reason = "a condition that does not parse fails the test; the Result is the check's"
+    )]
     fn checked(text: &str) -> Result<(), String> {
-        check(&parser::condition(text).expect("parses")).map_err(|refused| refused.message)
+        let condition = parser::condition(text).expect("the condition should parse");
+        check(&condition).map_err(|refused| refused.message)
     }
 
     #[test]
@@ -203,19 +208,19 @@ mod tests {
         );
         assert!(
             checked("Amount + 'x' > 1")
-                .expect_err("text")
+                .expect_err("arithmetic on text should be refused")
                 .contains("arithmetic")
         );
         assert!(checked("-'x' = A").is_err());
         assert!(checked("A || B + 1 = 1").is_err());
         assert!(
             checked("Urgent > true")
-                .expect_err("order")
+                .expect_err("an order of booleans should be refused")
                 .contains("no order")
         );
         assert!(
             checked("A like 1")
-                .expect_err("like")
+                .expect_err("like over an integer should be refused")
                 .contains("like reads text")
         );
         assert!(checked("A in ('x', 1)").is_err());
