@@ -40,6 +40,29 @@ impl Truth {
             Self::False(why) | Self::Unknown(why) => Some(why),
         }
     }
+
+    /// Why it did not hold, taken; `None` when it did.
+    #[must_use]
+    pub fn into_reason(self) -> Option<String> {
+        match self {
+            Self::True => None,
+            Self::False(why) | Self::Unknown(why) => Some(why),
+        }
+    }
+}
+
+/// Names whose absence is not put into words, for a decision nobody asks
+/// the reason of.
+struct Quiet<'a>(&'a dyn Names);
+
+impl Names for Quiet<'_> {
+    fn value(&self, name: &str) -> Option<&str> {
+        self.0.value(name)
+    }
+
+    fn absent(&self, _: &str) -> String {
+        String::new()
+    }
 }
 
 impl Condition {
@@ -48,6 +71,13 @@ impl Condition {
     #[must_use]
     pub fn evaluate(&self, names: &dyn Names) -> Truth {
         self.decide(names, true)
+    }
+
+    /// Whether this condition holds over `names`, as [`Condition::evaluate`]
+    /// decides it, with no reason written.
+    #[must_use]
+    pub fn holds(&self, names: &dyn Names) -> bool {
+        self.decide(&Quiet(names), false).holds()
     }
 
     /// Decide, writing the reason a part did not hold only when `explain`
@@ -137,10 +167,13 @@ fn any(parts: &[Condition], names: &dyn Names, explain: bool) -> Truth {
     for part in parts {
         match part.decide(names, explain) {
             Truth::True => return Truth::True,
-            Truth::False(why) => reasons.push(why),
+            Truth::False(why) if explain => reasons.push(why),
+            Truth::False(_) => {}
             Truth::Unknown(why) => {
                 unknown = true;
-                reasons.push(why);
+                if explain {
+                    reasons.push(why);
+                }
             }
         }
     }

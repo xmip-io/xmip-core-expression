@@ -156,6 +156,13 @@ impl Expression {
     pub fn evaluate(&self, names: &dyn Names) -> Truth {
         self.condition.evaluate(names)
     }
+
+    /// Whether it holds over `names`: [`Expression::evaluate`]'s decision
+    /// with no reason written, for one that reads none.
+    #[must_use]
+    pub fn holds(&self, names: &dyn Names) -> bool {
+        self.condition.holds(names)
+    }
 }
 
 /// Two expressions are equal when they compile to the same tree, however
@@ -218,6 +225,41 @@ mod tests {
             ["Amount", "MessageType", "header:http.x-channel"]
         );
         assert_eq!(Expression::everything().text(), "true");
+    }
+
+    /// `holds` decides what `evaluate` does, over every kind of condition.
+    #[test]
+    fn whether_it_holds_is_what_it_evaluates_to() {
+        struct One;
+        impl Names for One {
+            fn value(&self, name: &str) -> Option<&str> {
+                (name == "Amount").then_some("1500")
+            }
+        }
+        for text in [
+            "true",
+            "Amount > 1000",
+            "not Amount > 1000",
+            "Region = 'SE'",
+            "not Region = 'SE'",
+            "Region = 'SE' or Amount = 1500",
+            "Region = 'SE' or Amount = 1",
+            "Region = 'SE' and Amount = 1",
+            "Amount in (1, 1500)",
+            "Amount not in (1, 1500)",
+            "Amount like '15%'",
+            "Amount not like '15%'",
+            "exists Amount",
+            "exists Region",
+            "Region > 1 + 1",
+        ] {
+            let compiled = Expression::parse(text).expect(COMPILED);
+            assert_eq!(
+                compiled.holds(&One),
+                compiled.evaluate(&One).holds(),
+                "{text}"
+            );
+        }
     }
 
     #[test]
