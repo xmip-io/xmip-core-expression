@@ -60,6 +60,14 @@ impl Names for Quiet<'_> {
         self.0.value(name)
     }
 
+    fn several(&self, name: &str) -> Vec<&str> {
+        self.0.several(name)
+    }
+
+    fn holds_several(&self) -> bool {
+        self.0.holds_several()
+    }
+
     fn absent(&self, _: &str) -> String {
         String::new()
     }
@@ -97,6 +105,15 @@ impl Condition {
                 Truth::Unknown(_) if explain => inner.decide(names, true),
                 unknown @ Truth::Unknown(_) => unknown,
             },
+            _ => self.over_each(names, explain),
+        }
+    }
+
+    /// Decide one comparison, each of its names having one value. A group
+    /// or `not` holds conditions and is decided by them.
+    pub(crate) fn compare(&self, names: &dyn Names, explain: bool) -> Truth {
+        match self {
+            Self::All(_) | Self::Any(_) | Self::Not(_) => self.decide(names, explain),
             Self::Compare {
                 left,
                 comparison,

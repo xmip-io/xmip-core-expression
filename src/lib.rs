@@ -39,7 +39,9 @@
 //! carrying its reason, in SQL's three truths ([`Truth`]) — never a silent
 //! false. A name reads text through [`Names`], and the text is read as the
 //! kind of what it meets: `Amount > 1000` reads Amount as an integer,
-//! `Amount = '1000'` as text.
+//! `Amount = '1000'` as text. Where a name has several values, a comparison
+//! holds if any value makes it hold, and `<>`, `not like` and `not in` only
+//! if every one does.
 //!
 //! **One canonical spelling.** [`Condition`]'s `Display` writes the text a
 //! designer writes back when it edits (ADR-0064 clause 4): canonical text
@@ -55,6 +57,7 @@ mod lexer;
 mod operand;
 mod parser;
 mod reading;
+mod several;
 mod truth;
 mod value;
 
@@ -75,6 +78,17 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub trait Names {
     /// The text `name` has, or `None`.
     fn value(&self, name: &str) -> Option<&str>;
+
+    /// Every value of a name that may have more than one, asked where
+    /// [`Names::holds_several`] says there may be one.
+    fn several(&self, _: &str) -> Vec<&str> {
+        Vec::new()
+    }
+
+    /// Whether any name read here may have several values.
+    fn holds_several(&self) -> bool {
+        false
+    }
 
     /// The reason a name has no value, in the reader's own words.
     fn absent(&self, name: &str) -> String {
