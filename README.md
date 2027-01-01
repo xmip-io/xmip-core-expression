@@ -24,7 +24,7 @@ says what holds the value:
 | `message.Amount`, `message["Ship To"]` | a property of the Xmip Message, what Promotion added among them |
 | `message.edi("UNH/2/1")`, `message.section[1].xpath("/Order/Total")` | a path into its content |
 | `message.size`, `message.section[0].contract` | what the Xmip Message is |
-| `journey.subscription`, `journey.send_port`, `journey.depth` | the Xmip Journey it is on, in a Work Process and a Correlation's key |
+| `journey.subscription`, `journey.send_port`, `journey.depth`, `journey.Region` | the Xmip Journey it is on, in a Work Process and a Correlation's key |
 | `workprocess.Delivered` | a value the Work Process's Instance keeps |
 
 A word alone is no name. What may be done with one:

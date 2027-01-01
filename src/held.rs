@@ -34,6 +34,10 @@ pub const OWN_WORDS: [&str; 7] = [
     "section",
 ];
 
+/// What a Xmip Journey knows of itself, which no Xmip Subscription declares: a
+/// context property of a Xmip Journey has another name.
+pub const JOURNEY_WORDS: [&str; 5] = ["origin", "subscription", "previous", "send_port", "depth"];
+
 /// A property under a short name of its own, and what it is kept under.
 const SHORT: [(&str, &str); 4] = [
     ("media-type", property::PAYLOAD_TYPE),
@@ -43,7 +47,13 @@ const SHORT: [(&str, &str); 4] = [
 ];
 
 /// What Xmip concluded of an arrival: kept under `xmip.` and these.
-const CONCLUDED: [&str; 4] = ["transport", "message", "identity", "arriving"];
+const CONCLUDED: [&str; 5] = [
+    "transport",
+    "message",
+    "identity",
+    "arriving",
+    "arrival-time",
+];
 
 /// The property of a Message Context `name` reads.
 ///
@@ -206,6 +216,8 @@ mod tests {
             ("stream.party.receiver", property::PARTY_RECEIVER),
             ("stream.transport.identity", &transport),
             ("stream.arriving", property::ARRIVING),
+            ("stream.arrival_time", property::ARRIVAL_TIME),
+            ("stream.file.modified", property::FILE_MODIFIED),
             ("stream.identity.misaligned", property::MISALIGNED),
         ] {
             assert_eq!(key(name), Ok(property.to_string()), "{name}");

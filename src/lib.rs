@@ -70,7 +70,10 @@ mod value;
 
 pub use computed::Computed;
 pub use condition::{Alternatives, Comparison, Condition, OPERATORS, Place};
-pub use held::{JOURNEY, MESSAGE, OWN_WORDS, STREAM, WORK_PROCESS, context_key, context_name};
+pub use held::{
+    JOURNEY, JOURNEY_WORDS, MESSAGE, OWN_WORDS, STREAM, WORK_PROCESS, context_key, context_name,
+};
+pub use lexer::is_word;
 pub use name::{Name, Step};
 pub use operand::{Operand, Operator, Type};
 pub use parser::{alternatives, operand};

@@ -107,7 +107,8 @@ pub(crate) fn word_character(character: char) -> bool {
 }
 
 /// Whether `text` is one word, so a name may have it after a point.
-pub(crate) fn is_word(text: &str) -> bool {
+#[must_use]
+pub fn is_word(text: &str) -> bool {
     text.starts_with(|first: char| first.is_alphabetic() || first == '_')
         && text.chars().all(word_character)
 }
