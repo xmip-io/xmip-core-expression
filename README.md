@@ -41,6 +41,10 @@ A word alone is no name. What may be done with one:
 - **Numbers**: `1_000`, `1000.50`, `+ - * /`, `as i64`, `as f64` and
   `.parse::<f64>()`. A decimal is an `f64`: right for comparing an amount,
   not exact for adding amounts up.
+- **Two names**: `==` and `!=` compare them as text. Which comes first takes a
+  kind: `message.Temperature > message.Limit as f64` for numbers,
+  `message.From < format!("{}", message.To)` for text. Without one it is
+  refused, since as text 9 comes after 10.
 
 No loops, no functions of the user's own, no input or output. A form of SQL
 (Structured Query Language) is refused with the one there is: `and` with

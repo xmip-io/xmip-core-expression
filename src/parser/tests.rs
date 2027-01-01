@@ -56,7 +56,7 @@ fn every_form_of_the_approved_page_prints_back_as_written() {
         "stream.party.sender == stream.party.receiver",
         "message.section.len() > 1 && message.section[0].contract == \"Order\"",
         r#"message.OrderNo.regex(r"^INV-(\d+)$") == 12345"#,
-        "workprocess.Accepted >= workprocess.Ordered",
+        "workprocess.Accepted >= workprocess.Ordered as f64",
         "message.Total.parse::<f64>() / message.Lines as f64 > 2.5",
     ] {
         assert_eq!(condition(text).expect(PARSED).to_string(), text);

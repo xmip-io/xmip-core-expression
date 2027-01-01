@@ -5,8 +5,10 @@
 //!
 //! A name has no kind of its own: what it reads is text off the wire, and it
 //! takes the kind of what it meets — the literal it is compared with, the
-//! arithmetic it is part of. Only parts whose kind is known can disagree,
-//! and an integer and a decimal disagree as they do in Rust.
+//! arithmetic it is part of. Two names are equal as text, and have no order
+//! until one says its kind: as text, 9 comes after 10. Only parts whose kind is
+//! known can disagree, and an integer and a decimal disagree as they do in
+//! Rust.
 
 use contract::ContractError;
 
@@ -66,8 +68,9 @@ impl Kind {
 ///
 /// # Errors
 /// Two parts whose kinds cannot meet, arithmetic on what is no number, a
-/// question of text asked of what is none, an order asked of booleans, or a
-/// comparison that reads nothing — each said with the part it is about.
+/// question of text asked of what is none, an order asked of booleans or of
+/// names alone, or a comparison that reads nothing — each said with the part
+/// it is about.
 pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().try_for_each(check),
@@ -80,6 +83,12 @@ pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
             let kind = meet(condition, kind(left)?, kind(right)?)?;
             if comparison.orders() && kind == Kind::Boolean {
                 return Err(error(format!("{condition}: a boolean has no order")));
+            }
+            if comparison.orders() && kind == Kind::Unknown {
+                return Err(error(format!(
+                    "{condition}: nothing says whether numbers or text are put in order; write \
+                     {right} as f64 for numbers, or format!(\"{{}}\", {right}) for text"
+                )));
             }
             read(condition, &[left, right])
         }
@@ -220,6 +229,8 @@ mod tests {
             "x.Urgent == true",
             "x.MessageType == \"Order\"",
             "x.A == x.B",
+            "x.A > x.B as f64",
+            "x.From < format!(\"{}\", x.To)",
             "x.Amount + 1 > x.Limit",
             "x.A * x.B > 1.5 && x.A * x.B > 1",
             "x.Lines as f64 * 1.25 > 10.0",
@@ -244,6 +255,8 @@ mod tests {
             ("-\"x\" == x.A", "arithmetic"),
             ("x.A > 1 + 1.5", "an integer meets a decimal; write 1.0"),
             ("x.Urgent > true", "no order"),
+            ("x.A > x.B", "write x.B as f64 for numbers"),
+            ("x.A.or(x.B) <= x.C", "nothing says whether numbers or text"),
             (
                 "x.A.starts_with(1)",
                 "starts_with reads text, not an integer",

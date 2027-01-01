@@ -154,3 +154,22 @@ fn true_takes_everything_and_false_nothing() {
     );
     assert_eq!(truth("!true"), Truth::False("true holds".to_string()));
 }
+
+#[test]
+fn two_names_are_put_in_order_as_the_kind_one_of_them_says() {
+    let names = Promoted(BTreeMap::from([
+        ("m.Temperature", "9"),
+        ("m.Limit", "10"),
+        ("m.From", "2027-01-01"),
+        ("m.To", "2027-02-01"),
+    ]));
+    for (text, holds) in [
+        ("m.Temperature > m.Limit as f64", false),
+        ("m.Temperature as f64 < m.Limit", true),
+        ("m.From < format!(\"{}\", m.To)", true),
+        ("m.From == m.To", false),
+    ] {
+        let condition = condition(text).expect("the condition should parse");
+        assert_eq!(condition.holds(&names), holds, "{text}");
+    }
+}
