@@ -1,19 +1,20 @@
 //! An operand read against one set of names: the value it has, or the
 //! reason it has none.
 //!
-//! A value that is not there is *unknown*, SQL's third truth, and carries
-//! its reason — "nothing promoted Region", "Amount is 'about ten', which is
-//! not an integer" — so a condition over it neither holds nor silently
-//! fails. What a name reads is text; it is read as the kind of what it
-//! meets, here and only here (see [`super::value`]).
+//! A value that is not there is *unknown*, a third truth, and carries its
+//! reason — "nothing promoted message.Region", "message.Amount is "about
+//! ten", which is not a number" — so a condition over it neither holds nor
+//! silently fails. What a name reads is text; it is read as the kind of what
+//! it meets, here and only here (see [`super::value`]). Text with a point or
+//! an exponent, met by an integer, is compared as the decimal it is.
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::Names;
 use super::lexer::Quoted;
-use super::operand::{Operand, Operator};
-use super::value::{Value, boolean};
+use super::operand::{Operand, Operator, Type};
+use super::value::{Decimal, Value, boolean};
 
 /// The reason an operand has no value.
 pub(crate) type Unknown = String;
@@ -27,14 +28,21 @@ pub(crate) enum Reading<'a> {
         text: &'a str,
     },
     Text(Cow<'a, str>),
-    Integer(i64),
+    Number(Number),
     Boolean(bool),
+}
+
+/// A number, whole or decimal.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Number {
+    Integer(i64),
+    Decimal(Decimal),
 }
 
 /// Two readings settled on one kind, for a comparison.
 pub(crate) enum Settled<'a> {
     Text(Cow<'a, str>, Cow<'a, str>),
-    Integer(i64, i64),
+    Number(Number, Number),
     Boolean(bool, bool),
 }
 
@@ -43,25 +51,18 @@ pub(crate) fn read<'a>(operand: &'a Operand, names: &'a dyn Names) -> Result<Rea
     match operand {
         Operand::Name(name) => names
             .value(name)
-            .map(|text| Reading::Raw { name, text })
+            .map(|text| Reading::Raw {
+                name: name.text(),
+                text,
+            })
             .ok_or_else(|| names.absent(name)),
-        Operand::Literal(Value::Text(text)) => Ok(Reading::Text(Cow::Borrowed(text))),
-        Operand::Literal(Value::Integer(number)) => Ok(Reading::Integer(*number)),
-        Operand::Literal(Value::Boolean(flag)) => Ok(Reading::Boolean(*flag)),
-        Operand::Negate(inner) => read(inner, names)?
-            .integer()?
-            .checked_neg()
-            .map(Reading::Integer)
-            .ok_or_else(|| format!("{operand} overflows")),
-        Operand::Binary {
-            left,
-            operator: Operator::Concat,
-            right,
-        } => {
-            let mut joined = read(left, names)?.into_text().into_owned();
-            joined.push_str(&read(right, names)?.into_text());
-            Ok(Reading::Text(Cow::Owned(joined)))
+        Operand::Literal(value) => Ok(Reading::of(value)),
+        Operand::Negate(inner) => match read(inner, names)?.number()? {
+            Number::Integer(number) => number.checked_neg().map(Number::Integer),
+            Number::Decimal(number) => Decimal::new(-number.get()).map(Number::Decimal),
         }
+        .map(Reading::Number)
+        .ok_or_else(|| format!("{operand} overflows")),
         Operand::Binary {
             left,
             operator,
@@ -69,56 +70,158 @@ pub(crate) fn read<'a>(operand: &'a Operand, names: &'a dyn Names) -> Result<Rea
         } => arithmetic(
             operand,
             *operator,
-            &read(left, names)?,
-            &read(right, names)?,
+            read(left, names)?.number()?,
+            read(right, names)?.number()?,
         ),
-        Operand::Coalesce(parts) => {
-            let mut reasons = Vec::new();
-            for part in parts {
-                match read(part, names) {
-                    Ok(reading) => return Ok(reading),
-                    Err(reason) => reasons.push(reason),
-                }
+        Operand::Format { pieces, values } => {
+            let mut pieces = pieces.iter();
+            let mut text = pieces.next().cloned().unwrap_or_default();
+            for (value, after) in values.iter().zip(pieces) {
+                text.push_str(&read(value, names)?.into_text());
+                text.push_str(after);
             }
-            Err(reasons.join("; and "))
+            Ok(Reading::Text(Cow::Owned(text)))
         }
+        Operand::Or { value, other } | Operand::UnwrapOr { value, other } => read(value, names)
+            .or_else(|missing| {
+                read(other, names).map_err(|other| format!("{missing}; and {other}"))
+            }),
+        Operand::Cast { value, to } => {
+            let number = read(value, names)?.number()?;
+            Ok(Reading::Number(match (number, to) {
+                (Number::Decimal(decimal), Type::Integer) => Number::Integer(whole(decimal)),
+                (number, Type::Decimal) => Number::Decimal(number.decimal()),
+                (number, _) => number,
+            }))
+        }
+        Operand::Parse { value, to } => parsed(operand, &read(value, names)?.text(), *to),
     }
+}
+
+/// `text`, what `operand` parses, read as `to`.
+fn parsed<'a>(operand: &Operand, text: &str, to: Type) -> Result<Reading<'a>, Unknown> {
+    let read = match to {
+        Type::Integer => text
+            .trim()
+            .parse()
+            .ok()
+            .map(Number::Integer)
+            .map(Reading::Number),
+        Type::Decimal => Decimal::read(text)
+            .map(Number::Decimal)
+            .map(Reading::Number),
+        Type::Boolean => boolean(text).map(Reading::Boolean),
+    };
+    read.ok_or_else(|| {
+        let kind = to.spelling();
+        format!("{operand} reads {}, which is not {kind}", Quoted(text))
+    })
 }
 
 fn arithmetic<'a>(
     operand: &Operand,
     operator: Operator,
-    left: &Reading<'_>,
-    right: &Reading<'_>,
+    left: Number,
+    right: Number,
 ) -> Result<Reading<'a>, Unknown> {
-    let (left, right) = (left.integer()?, right.integer()?);
-    let result = match operator {
-        Operator::Add => left.checked_add(right),
-        Operator::Subtract => left.checked_sub(right),
-        Operator::Multiply => left.checked_mul(right),
-        Operator::Divide if right == 0 => return Err(format!("{operand} divides by zero")),
-        Operator::Divide => left.checked_div(right),
-        Operator::Concat => None,
+    let result = if let (Number::Integer(left), Number::Integer(right)) = (left, right) {
+        match operator {
+            Operator::Add => left.checked_add(right),
+            Operator::Subtract => left.checked_sub(right),
+            Operator::Multiply => left.checked_mul(right),
+            Operator::Divide if right == 0 => return Err(format!("{operand} divides by zero")),
+            Operator::Divide => left.checked_div(right),
+        }
+        .map(Number::Integer)
+    } else {
+        let (left, right) = (left.decimal().get(), right.decimal().get());
+        Decimal::new(match operator {
+            Operator::Add => left + right,
+            Operator::Subtract => left - right,
+            Operator::Multiply => left * right,
+            Operator::Divide if right == 0.0 => return Err(format!("{operand} divides by zero")),
+            Operator::Divide => left / right,
+        })
+        .map(Number::Decimal)
     };
     result
-        .map(Reading::Integer)
+        .map(Reading::Number)
         .ok_or_else(|| format!("{operand} overflows"))
 }
 
-impl<'a> Reading<'a> {
-    /// Read as an integer; a name's text that is not one is unknown, said.
+/// `decimal` as an `i64`, its part after the point left out, as Rust's `as`
+/// does it: one past the integers is the last of them.
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "what the expression's own `as i64` asks for"
+)]
+const fn whole(decimal: Decimal) -> i64 {
+    decimal.get() as i64
+}
+
+impl Number {
+    /// `text` as the number it is written as: whole, or with a point or an
+    /// exponent a decimal. Digits past the integers are no number here,
+    /// since an `f64` would read two of them as one.
+    fn read(text: &str) -> Option<Self> {
+        let text = text.trim();
+        if let Ok(number) = text.parse() {
+            return Some(Self::Integer(number));
+        }
+        text.contains(['.', 'e', 'E'])
+            .then(|| Decimal::read(text))?
+            .map(Self::Decimal)
+    }
+
+    /// The number as a decimal, as Rust's `as f64` gives it.
     #[expect(
-        clippy::map_err_ignore,
-        reason = "a ParseIntError says the text is no integer in range, as the reason does"
+        clippy::cast_precision_loss,
+        reason = "an integer past 2^53 is the nearest f64, as Rust's `as f64` has it"
     )]
-    pub(crate) fn integer(&self) -> Result<i64, Unknown> {
+    fn decimal(self) -> Decimal {
         match self {
-            Self::Integer(number) => Ok(*number),
-            Self::Raw { name, text } => text
-                .trim()
-                .parse()
-                .map_err(|_| format!("{name} is '{text}', which is not an integer")),
-            other => Err(format!("{} is not an integer", other.show())),
+            // Every i64 has a finite f64 nearest it.
+            Self::Integer(number) => Decimal::new(number as f64).unwrap_or(Decimal::ZERO),
+            Self::Decimal(number) => number,
+        }
+    }
+
+    /// Two numbers in order: whole ones as they are, else as decimals.
+    fn order(self, other: Self) -> Ordering {
+        if let (Self::Integer(left), Self::Integer(right)) = (self, other) {
+            return left.cmp(&right);
+        }
+        // Neither is ever what is no number, so they have an order.
+        let (left, right) = (self.decimal().get(), other.decimal().get());
+        left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+    }
+
+    fn show(self) -> String {
+        match self {
+            Self::Integer(number) => number.to_string(),
+            Self::Decimal(number) => number.to_string(),
+        }
+    }
+}
+
+impl<'a> Reading<'a> {
+    /// What a literal reads.
+    pub(crate) fn of(value: &'a Value) -> Self {
+        match value {
+            Value::Text(text) => Self::Text(Cow::Borrowed(text)),
+            Value::Integer(number) => Self::Number(Number::Integer(*number)),
+            Value::Decimal(number) => Self::Number(Number::Decimal(*number)),
+            Value::Boolean(flag) => Self::Boolean(*flag),
+        }
+    }
+
+    /// Read as a number; a name's text that is not one is unknown, said.
+    fn number(&self) -> Result<Number, Unknown> {
+        match self {
+            Self::Number(number) => Ok(*number),
+            Self::Raw { name, text } => Number::read(text)
+                .ok_or_else(|| format!("{name} is {}, which is not a number", Quoted(text))),
+            other => Err(format!("{} is not a number", other.show())),
         }
     }
 
@@ -126,17 +229,19 @@ impl<'a> Reading<'a> {
         match self {
             Self::Boolean(flag) => Ok(*flag),
             Self::Raw { name, text } => boolean(text)
-                .ok_or_else(|| format!("{name} is '{text}', which is not true or false")),
+                .ok_or_else(|| format!("{name} is {}, which is not true or false", Quoted(text))),
             other => Err(format!("{} is not true or false", other.show())),
         }
     }
 
-    /// Read as text: a name's as it is, a number and a truth as written.
+    /// Read as text: a name's as it is, a number and a truth as Rust's `{}`
+    /// writes them.
     pub(crate) fn text(&self) -> Cow<'a, str> {
         match self {
             Self::Raw { text, .. } => Cow::Borrowed(text),
             Self::Text(text) => text.clone(),
-            Self::Integer(number) => Cow::Owned(number.to_string()),
+            Self::Number(Number::Integer(number)) => Cow::Owned(number.to_string()),
+            Self::Number(Number::Decimal(number)) => Cow::Owned(number.get().to_string()),
             Self::Boolean(flag) => Cow::Owned(flag.to_string()),
         }
     }
@@ -150,12 +255,22 @@ impl<'a> Reading<'a> {
         }
     }
 
+    /// The value itself, a name's as the text it is.
+    pub(crate) fn value(self) -> Value {
+        match self {
+            Self::Number(Number::Integer(number)) => Value::Integer(number),
+            Self::Number(Number::Decimal(number)) => Value::Decimal(number),
+            Self::Boolean(flag) => Value::Boolean(flag),
+            text => Value::Text(text.into_text().into_owned()),
+        }
+    }
+
     /// As an explanation shows it: text quoted, the rest as written.
     pub(crate) fn show(&self) -> String {
         match self {
-            Self::Raw { text, .. } => quoted(text),
-            Self::Text(text) => quoted(text),
-            Self::Integer(number) => number.to_string(),
+            Self::Raw { text, .. } => Quoted(text).to_string(),
+            Self::Text(text) => Quoted(text).to_string(),
+            Self::Number(number) => number.show(),
             Self::Boolean(flag) => flag.to_string(),
         }
     }
@@ -163,18 +278,16 @@ impl<'a> Reading<'a> {
     /// This and `other` read as one kind: a name's text as the kind of what
     /// it meets, two names' as text.
     pub(crate) fn settle(self, other: Self) -> Result<Settled<'a>, Unknown> {
-        use Reading::{Boolean, Integer, Raw, Text};
+        use Reading::{Boolean, Number, Raw, Text};
         Ok(match (self, other) {
-            (Integer(left), right @ (Raw { .. } | Integer(_))) => {
-                Settled::Integer(left, right.integer()?)
-            }
-            (left @ Raw { .. }, Integer(right)) => Settled::Integer(left.integer()?, right),
-            (Boolean(left), right @ (Raw { .. } | Boolean(_))) => {
-                Settled::Boolean(left, right.boolean()?)
-            }
-            (left @ Raw { .. }, Boolean(right)) => Settled::Boolean(left.boolean()?, right),
             (left @ (Raw { .. } | Text(_)), right @ (Raw { .. } | Text(_))) => {
                 Settled::Text(left.into_text(), right.into_text())
+            }
+            (left @ (Raw { .. } | Number(_)), right @ (Raw { .. } | Number(_))) => {
+                Settled::Number(left.number()?, right.number()?)
+            }
+            (left @ (Raw { .. } | Boolean(_)), right @ (Raw { .. } | Boolean(_))) => {
+                Settled::Boolean(left.boolean()?, right.boolean()?)
             }
             (left, right) => {
                 return Err(format!(
@@ -191,7 +304,7 @@ impl Settled<'_> {
     pub(crate) fn order(&self) -> Ordering {
         match self {
             Self::Text(left, right) => left.cmp(right),
-            Self::Integer(left, right) => left.cmp(right),
+            Self::Number(left, right) => left.order(*right),
             Self::Boolean(left, right) => left.cmp(right),
         }
     }
@@ -199,234 +312,12 @@ impl Settled<'_> {
     /// Both sides as an explanation shows them.
     pub(crate) fn shown(&self) -> (String, String) {
         match self {
-            Self::Text(left, right) => (quoted(left), quoted(right)),
-            Self::Integer(left, right) => (left.to_string(), right.to_string()),
+            Self::Text(left, right) => (Quoted(left).to_string(), Quoted(right).to_string()),
+            Self::Number(left, right) => (left.show(), right.show()),
             Self::Boolean(left, right) => (left.to_string(), right.to_string()),
         }
     }
 }
 
-/// `text` as a text literal shows it.
-fn quoted(text: &str) -> String {
-    Quoted(text, '\'').to_string()
-}
-
-/// One piece of a `like` pattern.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Piece {
-    /// `%`: any run of characters, none included.
-    Run,
-    /// `_`: exactly one character.
-    One,
-    /// A character that matches only itself.
-    Itself(char),
-}
-
-/// The pieces of `pattern`: `%` a run, `_` one character, and, where an
-/// `escape` is given, the escape before `%`, `_` or itself that character
-/// as itself (SQL's `ESCAPE` clause).
-///
-/// # Errors
-/// The escape stands before anything else, or at the end: SQL's invalid
-/// escape sequence, said in words.
-pub(crate) fn pieces(pattern: &str, escape: Option<char>) -> Result<Vec<Piece>, Unknown> {
-    let mut pieces = Vec::with_capacity(pattern.len());
-    let mut characters = pattern.chars();
-    while let Some(character) = characters.next() {
-        pieces.push(match character {
-            found if Some(found) == escape => match characters.next() {
-                Some(next) if next == '%' || next == '_' || Some(next) == escape => {
-                    Piece::Itself(next)
-                }
-                _ => {
-                    let mut character = [0; 4];
-                    let found = Quoted(found.encode_utf8(&mut character), '\'');
-                    let pattern = Quoted(pattern, '\'');
-                    return Err(format!(
-                        "{found} escapes nothing where it stands in {pattern}: it escapes %, _ \
-                         or itself"
-                    ));
-                }
-            },
-            '%' => Piece::Run,
-            '_' => Piece::One,
-            other => Piece::Itself(other),
-        });
-    }
-    Ok(pieces)
-}
-
-/// Whether `text` matches the `like` pattern, as [`pieces`] reads it.
-/// Linear in the text for a pattern with one `%`, and never worse than the
-/// two lengths multiplied.
-///
-/// # Errors
-/// As [`pieces`].
-pub(crate) fn like(text: &str, pattern: &str, escape: Option<char>) -> Result<bool, Unknown> {
-    let pattern = pieces(pattern, escape)?;
-    let text: Vec<char> = text.chars().collect();
-    let (mut at, mut from) = (0, 0);
-    let mut retry: Option<(usize, usize)> = None;
-    while at < text.len() {
-        match pattern.get(from) {
-            Some(Piece::Run) => {
-                from += 1;
-                retry = Some((from, at));
-            }
-            Some(Piece::One) => {
-                at += 1;
-                from += 1;
-            }
-            Some(&Piece::Itself(wanted)) if wanted == text[at] => {
-                at += 1;
-                from += 1;
-            }
-            _ => match retry {
-                Some((after, start)) => {
-                    from = after;
-                    at = start + 1;
-                    retry = Some((after, at));
-                }
-                None => return Ok(false),
-            },
-        }
-    }
-    Ok(pattern[from..].iter().all(|&rest| rest == Piece::Run))
-}
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::operand;
-    use std::collections::BTreeMap;
-
-    struct Map(BTreeMap<&'static str, &'static str>);
-
-    impl Names for Map {
-        fn value(&self, name: &str) -> Option<&str> {
-            self.0.get(name).copied()
-        }
-    }
-
-    fn names() -> Map {
-        Map(BTreeMap::from([
-            ("First", "Ada"),
-            ("Last", "Lovelace"),
-            ("Amount", "1500"),
-            ("Words", "about ten"),
-            ("Big", "9223372036854775807"),
-        ]))
-    }
-
-    #[expect(
-        clippy::unwrap_in_result,
-        reason = "a value that does not parse fails the test; the Result is the reading's"
-    )]
-    fn value(text: &str) -> Result<String, Unknown> {
-        let parsed = operand(text).expect("the value should parse");
-        let names = names();
-        read(&parsed, &names).map(|reading| reading.show())
-    }
-
-    #[test]
-    fn values_are_computed_from_names_and_literals() {
-        assert_eq!(value("First || ' ' || Last"), Ok("'Ada Lovelace'".into()));
-        assert_eq!(value("Amount + 1 * 2"), Ok("1502".into()));
-        assert_eq!(value("Amount / 7 - -1"), Ok("215".into()));
-        assert_eq!(value("-Amount"), Ok("-1500".into()));
-        assert_eq!(value("coalesce(Middle, First)"), Ok("'Ada'".into()));
-        assert_eq!(value("'n' || 1 || true"), Ok("'n1true'".into()));
-    }
-
-    #[test]
-    fn a_value_that_is_not_there_is_unknown_with_its_reason() {
-        assert_eq!(value("Middle"), Err("Middle has no value".into()));
-        assert_eq!(value("First || Middle"), Err("Middle has no value".into()));
-        assert_eq!(
-            value("Words + 1"),
-            Err("Words is 'about ten', which is not an integer".into())
-        );
-        assert_eq!(
-            value("Amount / 0"),
-            Err("Amount / 0 divides by zero".into())
-        );
-        assert_eq!(value("Big + 1"), Err("Big + 1 overflows".into()));
-        assert_eq!(
-            value("coalesce(Middle, Nick)"),
-            Err("Middle has no value; and Nick has no value".into())
-        );
-    }
-
-    #[test]
-    fn a_name_is_read_as_the_kind_it_meets() {
-        let amount = || Reading::Raw {
-            name: "Amount",
-            text: " 0012 ",
-        };
-        let as_integer = amount()
-            .settle(Reading::Integer(12))
-            .expect("digits should read as an integer");
-        assert_eq!(as_integer.shown().0, "12");
-        let as_text = amount()
-            .settle(Reading::Text("x".into()))
-            .expect("a name's text should read as text");
-        assert_eq!(as_text.shown().0, "' 0012 '");
-        assert!(amount().settle(Reading::Boolean(true)).is_err());
-        assert!(
-            Reading::Text("x".into())
-                .settle(Reading::Integer(1))
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn like_matches_runs_and_single_characters() {
-        for (text, pattern, matched) in [
-            ("EU-0042", "EU%", true),
-            ("EU-0042", "%42", true),
-            ("EU-0042", "%-00%", true),
-            ("EU-0042", "EU-00_2", true),
-            ("EU-0042", "EU_", false),
-            ("", "%", true),
-            ("", "_", false),
-            ("aaab", "%a%ab", true),
-            ("naïve", "na_ve", true),
-            ("abc", "abc", true),
-            ("abc", "abd", false),
-        ] {
-            assert_eq!(
-                like(text, pattern, None),
-                Ok(matched),
-                "{text} like {pattern}"
-            );
-        }
-    }
-
-    #[test]
-    fn an_escaped_wildcard_matches_only_itself() {
-        for (text, pattern, matched) in [
-            ("a_b-1", r"a\_b%", true),
-            ("axb-1", r"a\_b%", false),
-            ("100%", r"100\%", true),
-            ("1000", r"100\%", false),
-            (r"C:\in", r"C:\\in", true),
-            ("a_b-1", "a_b%", true),
-            ("axb-1", "a_b%", true),
-        ] {
-            let escape = pattern.contains('\\').then_some('\\');
-            assert_eq!(
-                like(text, pattern, escape),
-                Ok(matched),
-                "{text} like {pattern}"
-            );
-        }
-        assert_eq!(like("a!_b", "a!!!_b", Some('!')), Ok(true));
-        let refused = like("ab", r"a\b", Some('\\'))
-            .expect_err("an escape before a letter should be refused");
-        assert_eq!(
-            refused,
-            r"'\' escapes nothing where it stands in 'a\b': it escapes %, _ or itself"
-        );
-        assert!(like("a", r"a\", Some('\\')).is_err(), "at the end");
-    }
-}
+mod tests;

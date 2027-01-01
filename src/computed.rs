@@ -1,5 +1,5 @@
 //! A value compiled from its text: the language's names, literals,
-//! arithmetic, `||` and `coalesce`, with no condition around them — what a
+//! arithmetic, `format!` and `.unwrap_or`, with no condition around them — what a
 //! Work Process computes the values it keeps from (ADR-0066, amendment
 //! 2026-11-25). Parsed and checked once, as an [`super::Expression`] is,
 //! and computed from the tree.
@@ -9,7 +9,7 @@ use std::fmt;
 use contract::ContractError;
 
 use super::operand::Operand;
-use super::{Names, kind, parser, reading};
+use super::{Name, Names, Value, kind, parser, reading};
 
 /// A value compiled from its text, kept with the text it was written as.
 #[derive(Clone, Debug)]
@@ -47,7 +47,7 @@ impl Computed {
 
     /// Every name it reads, each once, sorted.
     #[must_use]
-    pub fn names(&self) -> Vec<&str> {
+    pub fn names(&self) -> Vec<&Name> {
         let mut found = Vec::new();
         self.operand.collect_names(&mut found);
         found.sort_unstable();
@@ -64,6 +64,16 @@ impl Computed {
     pub fn compute(&self, names: &dyn Names) -> Result<String, ContractError> {
         reading::read(&self.operand, names)
             .map(|reading| reading.into_text().into_owned())
+            .map_err(ContractError::new)
+    }
+
+    /// Its value over `names`, of its own kind: a name's alone is text.
+    ///
+    /// # Errors
+    /// As [`Self::compute`].
+    pub fn value(&self, names: &dyn Names) -> Result<Value, ContractError> {
+        reading::read(&self.operand, names)
+            .map(reading::Reading::value)
             .map_err(ContractError::new)
     }
 }
@@ -93,8 +103,8 @@ mod tests {
     struct Map(BTreeMap<&'static str, &'static str>);
 
     impl Names for Map {
-        fn value(&self, name: &str) -> Option<&str> {
-            self.0.get(name).copied()
+        fn value(&self, name: &Name) -> Option<&str> {
+            self.0.get(name.text()).copied()
         }
     }
 
@@ -103,39 +113,52 @@ mod tests {
 
     #[test]
     fn a_value_is_computed_from_names_as_the_kind_it_meets() {
-        let names = Map(BTreeMap::from([("Delivered", "3"), ("Quantity", "2")]));
-        let counted = Computed::parse("coalesce(Delivered, 0) + Quantity").expect(COMPILED);
+        let names = Map(BTreeMap::from([
+            ("workprocess.Delivered", "3"),
+            ("message.Quantity", "2"),
+        ]));
+        let counted = Computed::parse("workprocess.Delivered.unwrap_or(0) + message.Quantity")
+            .expect(COMPILED);
         assert_eq!(counted.compute(&names).expect(KNOWN), "5");
-        assert_eq!(counted.names(), ["Delivered", "Quantity"]);
-        assert_eq!(counted.text(), "coalesce(Delivered, 0) + Quantity");
-        let started = Computed::parse("coalesce(Accepted, 0)").expect(COMPILED);
-        assert_eq!(started.compute(&Map(BTreeMap::new())).expect(KNOWN), "0");
-        let joined = Computed::parse("'order ' || Quantity").expect(COMPILED);
-        assert_eq!(joined.compute(&names).expect(KNOWN), "order 2");
+        let read: Vec<&str> = counted.names().into_iter().map(Name::text).collect();
+        assert_eq!(read, ["message.Quantity", "workprocess.Delivered"]);
         assert_eq!(
-            Computed::parse("Delivered+Quantity").expect(COMPILED),
-            Computed::parse("Delivered + Quantity").expect(COMPILED),
+            counted.text(),
+            "workprocess.Delivered.unwrap_or(0) + message.Quantity"
+        );
+        let started = Computed::parse("workprocess.Accepted.unwrap_or(0)").expect(COMPILED);
+        assert_eq!(started.compute(&Map(BTreeMap::new())).expect(KNOWN), "0");
+        let joined = Computed::parse("format!(\"order {}\", message.Quantity)").expect(COMPILED);
+        assert_eq!(joined.compute(&names).expect(KNOWN), "order 2");
+        assert_eq!(counted.value(&names).expect(KNOWN), Value::Integer(5));
+        assert_eq!(
+            joined.value(&names).expect(KNOWN),
+            Value::Text("order 2".into())
+        );
+        assert_eq!(
+            Computed::parse("message.Delivered+message.Quantity").expect(COMPILED),
+            Computed::parse("message.Delivered + message.Quantity").expect(COMPILED),
             "compared by the tree, however spaced"
         );
     }
 
     #[test]
     fn a_value_that_cannot_be_known_says_why_and_a_condition_is_no_value() {
-        let names = Map(BTreeMap::from([("Delivered", "three")]));
-        let counted = Computed::parse("Delivered + 1").expect(COMPILED);
+        let names = Map(BTreeMap::from([("message.Delivered", "three")]));
+        let counted = Computed::parse("message.Delivered + 1").expect(COMPILED);
         assert_eq!(
             counted
                 .compute(&names)
                 .expect_err("words should not be added to")
                 .message,
-            "Delivered is 'three', which is not an integer"
+            "message.Delivered is \"three\", which is not a number"
         );
         assert!(
-            Computed::parse("Delivered + 'x'").is_err(),
+            Computed::parse("message.Delivered + \"x\"").is_err(),
             "arithmetic on text"
         );
         assert!(
-            Computed::parse("Delivered > 1").is_err(),
+            Computed::parse("message.Delivered > 1").is_err(),
             "a condition, not a value"
         );
         assert!(Computed::parse("").is_err(), "nothing");

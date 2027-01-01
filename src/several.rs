@@ -1,23 +1,23 @@
 //! A comparison over a name with several values, a token's groups say.
 //!
-//! `evidence:groups = 'approvers'` asks whether one of the values is, so it
+//! `identity.evidence["groups"] == "approvers"` asks whether one of the values is, so it
 //! holds where any value makes it hold. Its opposite asks that none is:
-//! `<>`, `not like` and `not in` hold only where every value makes them
-//! hold, so `X <> 'a'` and `not X = 'a'` decide alike. A value that cannot
+//! `!=` holds only where every value makes it hold, so `x != "a"` and
+//! `!(x == "a")` decide alike. A value that cannot
 //! be read leaves the comparison unknown unless another decides it.
 
 use super::condition::{Comparison, Condition};
-use super::{Names, Truth};
+use super::{Name, Names, Truth};
 
 /// The names of a comparison with one of its names settled on one value.
 struct Settled<'a> {
     names: &'a dyn Names,
-    name: &'a str,
+    name: &'a Name,
     text: &'a str,
 }
 
 impl Names for Settled<'_> {
-    fn value(&self, name: &str) -> Option<&str> {
+    fn value(&self, name: &Name) -> Option<&str> {
         if name == self.name {
             Some(self.text)
         } else {
@@ -25,7 +25,7 @@ impl Names for Settled<'_> {
         }
     }
 
-    fn several(&self, name: &str) -> Vec<&str> {
+    fn several(&self, name: &Name) -> Vec<&str> {
         if name == self.name {
             Vec::new()
         } else {
@@ -37,7 +37,7 @@ impl Names for Settled<'_> {
         self.names.holds_several()
     }
 
-    fn absent(&self, name: &str) -> String {
+    fn absent(&self, name: &Name) -> String {
         self.names.absent(name)
     }
 }
@@ -85,8 +85,7 @@ impl Condition {
             Self::Compare {
                 comparison: Comparison::NotEqual,
                 ..
-            } | Self::Like { negated: true, .. }
-                | Self::In { negated: true, .. }
+            }
         )
     }
 }
@@ -100,14 +99,14 @@ mod tests {
     struct Held;
 
     impl Names for Held {
-        fn value(&self, name: &str) -> Option<&str> {
+        fn value(&self, name: &Name) -> Option<&str> {
             self.several(name).first().copied()
         }
 
-        fn several(&self, name: &str) -> Vec<&str> {
-            match name {
-                "Group" => vec!["staff", "approvers", "7"],
-                "Role" => vec!["reader", "approvers"],
+        fn several(&self, name: &Name) -> Vec<&str> {
+            match name.text() {
+                "x.Group" => vec!["staff", "approvers", "7"],
+                "x.Role" => vec!["reader", "approvers"],
                 _ => Vec::new(),
             }
         }
@@ -126,37 +125,38 @@ mod tests {
     #[test]
     fn a_comparison_holds_where_any_value_makes_it_hold() {
         for text in [
-            "Group = 'staff'",
-            "Group = 'approvers'",
-            "Group like 'appr%'",
-            "Group in ('approvers', 'auditors')",
-            "Group > 5",
-            "Group = 'staff' and Group = 'approvers'",
-            "Group = Role",
+            "x.Group == \"staff\"",
+            "x.Group == \"approvers\"",
+            "x.Group.starts_with(\"appr\")",
+            "matches!(x.Group, \"approvers\" | \"auditors\")",
+            "x.Group > 5",
+            "x.Group == \"staff\" && x.Group == \"approvers\"",
+            "x.Group == x.Role",
         ] {
             assert!(truth(text).holds(), "{text}");
         }
-        assert!(!truth("Group = 'auditors'").holds());
+        assert!(!truth("x.Group == \"auditors\"").holds());
     }
 
     #[test]
     fn its_opposite_holds_only_where_every_value_makes_it_hold() {
         for text in [
-            "Group <> 'approvers'",
-            "not Group = 'approvers'",
-            "Group not like 'appr%'",
-            "Group not in ('approvers')",
+            "x.Group != \"approvers\"",
+            "!(x.Group == \"approvers\")",
+            "!x.Group.starts_with(\"appr\")",
+            "!matches!(x.Group, \"approvers\")",
+            "x.Group.is_none()",
         ] {
             assert!(matches!(truth(text), Truth::False(_)), "{text}");
         }
-        assert!(truth("Group <> 'auditors'").holds());
-        assert!(truth("not Group = 'auditors'").holds());
+        assert!(truth("x.Group != \"auditors\"").holds());
+        assert!(truth("!(x.Group == \"auditors\")").holds());
     }
 
     #[test]
     fn a_value_that_cannot_be_read_is_unknown_unless_another_decides() {
-        assert!(matches!(truth("Group > 9"), Truth::Unknown(_)));
-        assert!(matches!(truth("not Group > 9"), Truth::Unknown(_)));
-        assert!(matches!(truth("Absent = 'x'"), Truth::Unknown(_)));
+        assert!(matches!(truth("x.Group > 9"), Truth::Unknown(_)));
+        assert!(matches!(truth("!(x.Group > 9)"), Truth::Unknown(_)));
+        assert!(matches!(truth("x.Absent == \"x\""), Truth::Unknown(_)));
     }
 }

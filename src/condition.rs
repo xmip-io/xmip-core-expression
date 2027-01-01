@@ -1,57 +1,54 @@
-//! What an expression decides: conditions over operands, gathered in `and`
-//! and `or` groups, with `not` around any of them — and its one canonical
-//! spelling.
+//! What an expression decides: conditions over operands, gathered by `&&`
+//! and `||`, with `!` before any of them, and its one canonical spelling.
 //!
 //! A condition is exactly what a designer's row or group holds (ADR-0066
-//! clause 3): a comparison, `like`, `in` or `exists` is a row; `and` and
-//! `or` are groups, kept as written, so `a and (b and c)` is a group inside
-//! a group and prints back the same way.
+//! clause 3): a comparison, a question of text, `matches!` or `.is_some()`
+//! is a row; `&&` and `||` are groups, kept as written, so
+//! `a && (b && c)` is a group inside a group and prints back the same way.
 
 use std::fmt;
 
-use super::lexer::Quoted;
-use super::operand::{Listed, Operand};
+use super::name::Name;
+use super::operand::{Operand, PRIMARY};
 use super::value::Value;
 
 /// A condition, parsed once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Condition {
     /// Every part holds. Empty, it is `true`: everything.
-    All(Vec<Condition>),
+    All(Vec<Self>),
     /// At least one part holds. Empty, it is `false`: nothing.
-    Any(Vec<Condition>),
-    Not(Box<Condition>),
+    Any(Vec<Self>),
+    Not(Box<Self>),
     /// `left <comparison> right`.
     Compare {
         left: Operand,
         comparison: Comparison,
         right: Operand,
     },
-    /// `value like pattern`, or `not like`: `%` is any run of characters,
-    /// `_` any one. With `escape 'c'`, SQL's `ESCAPE` clause, `c` before
-    /// `%`, `_` or itself is that character as itself.
-    Like {
+    /// `value.starts_with(part)` and its two like: every character of
+    /// `part` is itself.
+    Holds {
         value: Operand,
-        pattern: Operand,
-        negated: bool,
-        escape: Option<char>,
+        place: Place,
+        part: Operand,
     },
-    /// `value in (a, b, …)`, or `not in`.
-    In {
+    /// `matches!(value, "SE" | "NO")`: it is one of these.
+    Matches {
         value: Operand,
-        list: Vec<Operand>,
-        negated: bool,
+        list: Vec<Value>,
     },
-    /// `exists value`: it has a value. `value is not null` reads as this,
-    /// and `value is null` as `not exists value`.
-    Exists(Operand),
+    /// `value.is_some()`, or `value.is_none()` where `some` is false.
+    Present {
+        value: Operand,
+        some: bool,
+    },
 }
 
 /// The six comparisons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Comparison {
     Equal,
-    /// `<>`; `!=` reads as it.
     NotEqual,
     Less,
     LessOrEqual,
@@ -74,8 +71,8 @@ impl Comparison {
     #[must_use]
     pub const fn spelling(self) -> &'static str {
         match self {
-            Self::Equal => "=",
-            Self::NotEqual => "<>",
+            Self::Equal => "==",
+            Self::NotEqual => "!=",
             Self::Less => "<",
             Self::LessOrEqual => "<=",
             Self::Greater => ">",
@@ -90,70 +87,93 @@ impl Comparison {
     }
 }
 
-/// The words a row's operator is, in the order a designer offers them:
-/// the six comparisons, then `like`, `not like`, `in`, `not in` and
-/// `exists`.
-pub const OPERATORS: [&str; 11] = [
-    "=", "<>", "<", "<=", ">", ">=", LIKE, NOT_LIKE, IN, NOT_IN, EXISTS,
+/// Where in a text another is asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Start,
+    End,
+    Anywhere,
+}
+
+impl Place {
+    /// Every place, in the order a designer offers them.
+    pub const ALL: [Self; 3] = [Self::Start, Self::End, Self::Anywhere];
+
+    /// The method that asks there.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Start => "starts_with",
+            Self::End => "ends_with",
+            Self::Anywhere => "contains",
+        }
+    }
+
+    pub(crate) fn finds(self, text: &str, part: &str) -> bool {
+        match self {
+            Self::Start => text.starts_with(part),
+            Self::End => text.ends_with(part),
+            Self::Anywhere => text.contains(part),
+        }
+    }
+}
+
+/// The words a row's operator is, in the order a designer offers them: the
+/// six comparisons, the three questions of text, `matches!`, `is_some` and
+/// `is_none`.
+pub const OPERATORS: [&str; 12] = [
+    "==",
+    "!=",
+    "<",
+    "<=",
+    ">",
+    ">=",
+    "starts_with",
+    "ends_with",
+    "contains",
+    MATCHES,
+    IS_SOME,
+    IS_NONE,
 ];
 
-pub(crate) const LIKE: &str = "like";
-pub(crate) const NOT_LIKE: &str = "not like";
-pub(crate) const IN: &str = "in";
-pub(crate) const NOT_IN: &str = "not in";
-pub(crate) const EXISTS: &str = "exists";
-/// The word before a `like`'s escape character.
-pub(crate) const ESCAPE_WORD: &str = "escape";
-
-/// The escape [`Condition::starts_with`] writes: the backslash.
-pub const ESCAPE: char = '\\';
+pub(crate) const MATCHES: &str = "matches!";
+pub(crate) const IS_SOME: &str = "is_some";
+pub(crate) const IS_NONE: &str = "is_none";
 
 impl Condition {
-    /// Everything: an empty `and`, written `true`.
+    /// Everything: an empty `&&`, written `true`.
     #[must_use]
     pub const fn everything() -> Self {
         Self::All(Vec::new())
     }
 
-    /// `value` begins with `prefix`, every `%`, `_` and [`ESCAPE`] in it
-    /// matching only itself: `value like 'prefix%' escape '\'`. The one
-    /// place a text is turned into a pattern that matches it as written.
+    /// `value` begins with `prefix`, every character of it as itself.
     #[must_use]
     pub fn starts_with(value: Operand, prefix: &str) -> Self {
-        let mut pattern = String::with_capacity(prefix.len() + 1);
-        for character in prefix.chars() {
-            if matches!(character, '%' | '_' | ESCAPE) {
-                pattern.push(ESCAPE);
-            }
-            pattern.push(character);
-        }
-        pattern.push('%');
-        Self::Like {
+        Self::Holds {
             value,
-            pattern: Operand::Literal(Value::Text(pattern)),
-            negated: false,
-            escape: Some(ESCAPE),
+            place: Place::Start,
+            part: Operand::Literal(Value::Text(prefix.to_string())),
         }
     }
 
     /// The word of [`OPERATORS`] this condition is a row of; `None` for a
-    /// group and for `not`.
+    /// group and for `!`.
     #[must_use]
     pub const fn operator(&self) -> Option<&'static str> {
         Some(match self {
             Self::Compare { comparison, .. } => comparison.spelling(),
-            Self::Like { negated: false, .. } => LIKE,
-            Self::Like { negated: true, .. } => NOT_LIKE,
-            Self::In { negated: false, .. } => IN,
-            Self::In { negated: true, .. } => NOT_IN,
-            Self::Exists(_) => EXISTS,
+            Self::Holds { place, .. } => place.spelling(),
+            Self::Matches { .. } => MATCHES,
+            Self::Present { some: true, .. } => IS_SOME,
+            Self::Present { some: false, .. } => IS_NONE,
             Self::All(_) | Self::Any(_) | Self::Not(_) => return None,
         })
     }
 
     /// Every name this condition reads, each once, sorted.
     #[must_use]
-    pub fn names(&self) -> Vec<&str> {
+    pub fn names(&self) -> Vec<&Name> {
         let mut found = Vec::new();
         self.collect_names(&mut found);
         found.sort_unstable();
@@ -161,7 +181,7 @@ impl Condition {
         found
     }
 
-    fn collect_names<'a>(&'a self, into: &mut Vec<&'a str>) {
+    fn collect_names<'a>(&'a self, into: &mut Vec<&'a Name>) {
         match self {
             Self::All(parts) | Self::Any(parts) => {
                 for part in parts {
@@ -173,33 +193,39 @@ impl Condition {
                 left.collect_names(into);
                 right.collect_names(into);
             }
-            Self::Like { value, pattern, .. } => {
+            Self::Holds { value, part, .. } => {
                 value.collect_names(into);
-                pattern.collect_names(into);
+                part.collect_names(into);
             }
-            Self::In { value, list, .. } => {
-                value.collect_names(into);
-                for item in list {
-                    item.collect_names(into);
-                }
-            }
-            Self::Exists(value) => value.collect_names(into),
+            Self::Matches { value, .. } | Self::Present { value, .. } => value.collect_names(into),
         }
     }
 
-    /// Written as a part of a group or under `not`: a group with more than
-    /// one part in parentheses, so a group inside a group stays one.
-    fn write_part(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
+    /// Written as a part of a group: a group with more than one part in
+    /// parentheses, so a group inside a group stays one.
+    fn part(&self) -> impl fmt::Display {
+        fmt::from_fn(move |f| match self {
             Self::All(parts) | Self::Any(parts) if parts.len() > 1 => write!(f, "({self})"),
             _ => write!(f, "{self}"),
-        }
+        })
+    }
+
+    /// Written after `!`, which takes no more than what follows it directly.
+    fn negated(&self) -> impl fmt::Display {
+        fmt::from_fn(move |f| match self {
+            Self::All(parts) | Self::Any(parts) => match parts.as_slice() {
+                [] => write!(f, "{self}"),
+                [only] => write!(f, "{}", only.negated()),
+                _ => write!(f, "({self})"),
+            },
+            Self::Compare { .. } => write!(f, "({self})"),
+            _ => write!(f, "{self}"),
+        })
     }
 }
 
-/// The canonical spelling: keywords in lower case, one space between
-/// words, `<>` for not equal, `exists` for a value that is there,
-/// parentheses around a group inside a group and nowhere else.
+/// The canonical spelling: one space around an operator, parentheses around
+/// a group inside a group and nowhere else.
 impl fmt::Display for Condition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -207,9 +233,9 @@ impl fmt::Display for Condition {
             Self::Any(parts) if parts.is_empty() => f.write_str("false"),
             Self::All(parts) | Self::Any(parts) => {
                 let join = if matches!(self, Self::All(_)) {
-                    " and "
+                    " && "
                 } else {
-                    " or "
+                    " || "
                 };
                 for (index, part) in parts.iter().enumerate() {
                     if index > 0 {
@@ -218,52 +244,68 @@ impl fmt::Display for Condition {
                     if parts.len() == 1 {
                         write!(f, "{part}")?;
                     } else {
-                        part.write_part(f)?;
+                        write!(f, "{}", part.part())?;
                     }
                 }
                 Ok(())
             }
-            Self::Not(inner) => {
-                f.write_str("not ")?;
-                inner.write_part(f)
-            }
+            Self::Not(inner) => write!(f, "!{}", inner.negated()),
+            // Rust reads `x as f64 < y` as the opening of a type's
+            // parameters, so a cast there stands in parentheses.
+            Self::Compare {
+                left: left @ Operand::Cast { .. },
+                comparison: comparison @ (Comparison::Less | Comparison::LessOrEqual),
+                right,
+            } => write!(f, "({left}) {} {right}", comparison.spelling()),
             Self::Compare {
                 left,
                 comparison,
                 right,
             } => write!(f, "{left} {} {right}", comparison.spelling()),
-            Self::Like {
-                value,
-                pattern,
-                escape,
-                ..
-            } => {
-                write!(f, "{value} {} {pattern}", self.operator().unwrap_or(LIKE))?;
-                match escape {
-                    Some(escape) => {
-                        let mut character = [0; 4];
-                        let escape = Quoted(escape.encode_utf8(&mut character), '\'');
-                        write!(f, " {ESCAPE_WORD} {escape}")
-                    }
-                    None => Ok(()),
-                }
+            Self::Holds { value, place, part } => {
+                write!(f, "{}.{}({part})", value.at(PRIMARY), place.spelling())
             }
-            Self::In { value, list, .. } => {
-                let operator = self.operator().unwrap_or(IN);
-                write!(f, "{value} {operator} ({})", Listed(list))
+            Self::Matches { value, list } => {
+                write!(f, "{MATCHES}({value}, {})", Alternatives(list))
             }
-            Self::Exists(value) => write!(f, "{EXISTS} {value}"),
+            Self::Present { value, .. } => write!(
+                f,
+                "{}.{}()",
+                value.at(PRIMARY),
+                self.operator().unwrap_or(IS_SOME)
+            ),
         }
+    }
+}
+
+/// Literals written as a pattern's alternatives, ` | ` between them.
+#[derive(Clone, Copy, Debug)]
+pub struct Alternatives<'a>(pub &'a [Value]);
+
+impl fmt::Display for Alternatives<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, value) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(" | ")?;
+            }
+            write!(f, "{value}")?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::operand::Type;
 
-    fn equals(name: &str, number: i64) -> Condition {
+    fn name(text: &str) -> Operand {
+        Operand::Name(Name::of("message", text))
+    }
+
+    fn equals(text: &str, number: i64) -> Condition {
         Condition::Compare {
-            left: Operand::Name(name.into()),
+            left: name(text),
             comparison: Comparison::Equal,
             right: Operand::Literal(Value::Integer(number)),
         }
@@ -279,55 +321,73 @@ mod tests {
                 equals("f", 6),
                 equals("g", 7),
             ]))),
-            Condition::Not(Box::new(equals("h", 8))),
+            Condition::Not(Box::new(Condition::All(vec![equals("h", 8)]))),
             Condition::everything(),
         ]);
         assert_eq!(
-            filter.to_string(),
-            "a = 1 and (b = 2 or c = 3) and (d = 4 and e = 5) and not (f = 6 and g = 7) \
-             and not h = 8 and true"
+            filter.to_string().replace("message.", ""),
+            "a == 1 && (b == 2 || c == 3) && (d == 4 && e == 5) && !(f == 6 && g == 7) \
+             && !(h == 8) && true"
         );
         assert_eq!(Condition::Any(Vec::new()).to_string(), "false");
-        assert_eq!(Condition::All(vec![equals("a", 1)]).to_string(), "a = 1");
+        assert_eq!(
+            Condition::All(vec![equals("a", 1)]).to_string(),
+            "message.a == 1"
+        );
     }
 
     #[test]
     fn every_row_prints_as_its_operator() {
-        let name = || Operand::Name("Region".into());
-        let text = |t: &str| Operand::Literal(Value::Text(t.into()));
+        let text = |t: &str| Value::Text(t.into());
         let rows = [
-            Condition::Like {
-                value: name(),
-                pattern: text("E%"),
-                negated: true,
-                escape: None,
-            },
-            Condition::starts_with(name(), r"E_1%\"),
-            Condition::In {
-                value: name(),
+            Condition::starts_with(name("Region"), "E_1%"),
+            Condition::Not(Box::new(Condition::Matches {
+                value: name("Region"),
                 list: vec![text("EU"), text("US")],
-                negated: false,
+            })),
+            Condition::Present {
+                value: name("Region"),
+                some: true,
             },
-            Condition::Exists(name()),
+            Condition::Not(Box::new(Condition::Present {
+                value: name("Region"),
+                some: false,
+            })),
+            Condition::Compare {
+                left: Operand::Cast {
+                    value: Box::new(name("Amount")),
+                    to: Type::Decimal,
+                },
+                comparison: Comparison::Less,
+                right: name("Limit"),
+            },
         ];
         let printed: Vec<String> = rows.iter().map(ToString::to_string).collect();
         assert_eq!(
             printed,
             [
-                "Region not like 'E%'",
-                r"Region like 'E\_1\%\\%' escape '\'",
-                "Region in ('EU', 'US')",
-                "exists Region"
+                "message.Region.starts_with(\"E_1%\")",
+                "!matches!(message.Region, \"EU\" | \"US\")",
+                "message.Region.is_some()",
+                "!message.Region.is_none()",
+                "(message.Amount as f64) < message.Limit",
             ]
         );
-        assert_eq!(rows[2].operator(), Some("in"));
-        assert_eq!(Condition::everything().operator(), None);
-        assert_eq!(OPERATORS[1], Comparison::NotEqual.spelling());
+        assert_eq!(rows[0].operator(), Some("starts_with"));
+        assert_eq!(rows[1].operator(), None);
+        assert_eq!(rows[2].operator(), Some("is_some"));
+        for (operator, comparison) in OPERATORS.iter().zip(Comparison::ALL) {
+            assert_eq!(*operator, comparison.spelling());
+        }
+        for (operator, place) in OPERATORS[6..].iter().zip(Place::ALL) {
+            assert_eq!(*operator, place.spelling());
+        }
     }
 
     #[test]
     fn names_are_each_read_once_and_sorted() {
         let filter = Condition::Any(vec![equals("b", 1), equals("a", 2), equals("b", 3)]);
-        assert_eq!(filter.names(), ["a", "b"]);
+        let names: Vec<&str> = filter.names().into_iter().map(Name::text).collect();
+        assert_eq!(names, ["message.a", "message.b"]);
     }
 }

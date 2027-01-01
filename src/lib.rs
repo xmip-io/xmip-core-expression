@@ -9,39 +9,43 @@
 //! tree. It uses path, whose parser cursor it walks as `FHIRPath` does;
 //! path never uses it (ADR-0066, amendment 2026-11-28).
 //!
-//! Shaped like SQL's WHERE clause and deliberately small:
+//! Written as Rust writes it (ADR-0046, amendments 2026-12-30 and
+//! 2026-12-31), and deliberately small:
 //!
 //! ```text
-//! MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'
+//! message.MessageType == "Order" && !(message.Amount > 1000)
+//!     && stream.http.header["x-channel"] == "web"
 //! ```
 //!
-//! - **Names** are bare, with the prefix of the source that reads them
-//!   (`header:http.x-channel`, `party:sender`, `context:X`), or in double
-//!   quotes when they hold what a bare name cannot. **Text** is in single
-//!   quotes, a quote doubled inside it. **Integers** and **booleans**
-//!   (`true`, `false`) are written as themselves; there are no decimals.
-//! - **Conditions**: `=`, `<>` (and `!=`, read as `<>`), `<`, `<=`, `>`,
-//!   `>=`; `[not] like` with `%` and `_`, and SQL's `escape 'c'` making
-//!   `c` before `%`, `_` or itself that character as itself; `[not] in
-//!   (…)`; `exists X`, and `X is [not] null` read as it; `and`, `or`,
-//!   `not`, parentheses.
-//! - **Values**: `||` joins text, `+ - * /` compute integers, `coalesce(…)`
-//!   takes the first that has a value. A value on its own, with no
-//!   condition around it, compiles as a [`Computed`]: what a Work Process
-//!   keeps of its own is computed from one (ADR-0066, amendment
-//!   2026-11-25).
+//! - **What it reads** is a [`Name`]: what holds the value, and its steps —
+//!   `message.Amount`, `stream.file.name`, `message.section[0].size`,
+//!   `message.edi("UNH/2/1")`, `workprocess.Delivered`. A word alone is no
+//!   name.
+//! - **Comparing**: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`,
+//!   parentheses, and `matches!(x, "SE" | "NO")`.
+//! - **Text** in double quotes, or raw as `r"…"`; `.starts_with("…")`,
+//!   `.ends_with("…")`, `.contains("…")`, `format!("{}-{}", a, b)`.
+//! - **What may be missing**: `.is_some()`, `.is_none()`, `.or(…)`,
+//!   `.unwrap_or(…)`.
+//! - **Numbers**: `1_000`, `1000.50`, `+ - * /`, `as f64`, `as i64`,
+//!   `.parse::<f64>()`. A decimal is an `f64`.
+//! - A value on its own, with no condition around it, compiles as a
+//!   [`Computed`]: what a Work Process keeps of its own is computed from one
+//!   (ADR-0066, amendment 2026-11-25).
 //! - No loops, no functions of the user's own, no I/O: its cost grows with
-//!   its length alone.
+//!   its length alone. A form of SQL is refused with the one there is.
+//!
+//! **One relaxation of Rust's**: nobody unwraps first. A value that is not
+//! there is *unknown*, carrying its reason, in three truths ([`Truth`]), and
+//! what is unknown does not match — never a silent false. A name reads text
+//! through [`Names`], and the text is read as the kind of what it meets:
+//! `message.Amount > 1000` reads a number, `message.Amount == "1000"` text.
+//! Where a name has several values, a comparison holds if any value makes it
+//! hold, and `!=` only if every one does.
 //!
 //! **Parsed once, evaluated from the tree.** [`Expression::parse`] reads
 //! the text, checks every part's kind and keeps the tree; nothing
-//! evaluating it ever parses again. A value that is not there is *unknown*,
-//! carrying its reason, in SQL's three truths ([`Truth`]) — never a silent
-//! false. A name reads text through [`Names`], and the text is read as the
-//! kind of what it meets: `Amount > 1000` reads Amount as an integer,
-//! `Amount = '1000'` as text. Where a name has several values, a comparison
-//! holds if any value makes it hold, and `<>`, `not like` and `not in` only
-//! if every one does.
+//! evaluating it ever parses again.
 //!
 //! **One canonical spelling.** [`Condition`]'s `Display` writes the text a
 //! designer writes back when it edits (ADR-0064 clause 4): canonical text
@@ -52,8 +56,11 @@
 
 mod computed;
 mod condition;
+mod gone;
+mod held;
 mod kind;
 mod lexer;
+mod name;
 mod operand;
 mod parser;
 mod reading;
@@ -62,11 +69,13 @@ mod truth;
 mod value;
 
 pub use computed::Computed;
-pub use condition::{Comparison, Condition, ESCAPE, OPERATORS};
-pub use operand::{KEYWORDS, Operand, Operator};
-pub use parser::{operand, operands, pattern};
+pub use condition::{Alternatives, Comparison, Condition, OPERATORS, Place};
+pub use held::{JOURNEY, MESSAGE, OWN_WORDS, STREAM, WORK_PROCESS, context_key, context_name};
+pub use name::{Name, Step};
+pub use operand::{Operand, Operator, Type};
+pub use parser::{alternatives, operand};
 pub use truth::Truth;
-pub use value::{KINDS, Value};
+pub use value::{Decimal, KINDS, Value};
 
 use std::fmt;
 
@@ -77,11 +86,11 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 /// a transform's fields. The text a name has, or `None` when it has none.
 pub trait Names {
     /// The text `name` has, or `None`.
-    fn value(&self, name: &str) -> Option<&str>;
+    fn value(&self, name: &Name) -> Option<&str>;
 
     /// Every value of a name that may have more than one, asked where
     /// [`Names::holds_several`] says there may be one.
-    fn several(&self, _: &str) -> Vec<&str> {
+    fn several(&self, _: &Name) -> Vec<&str> {
         Vec::new()
     }
 
@@ -91,7 +100,7 @@ pub trait Names {
     }
 
     /// The reason a name has no value, in the reader's own words.
-    fn absent(&self, name: &str) -> String {
+    fn absent(&self, name: &Name) -> String {
         format!("{name} has no value")
     }
 }
@@ -161,7 +170,7 @@ impl Expression {
 
     /// Every name the expression reads, each once, sorted.
     #[must_use]
-    pub fn names(&self) -> Vec<&str> {
+    pub fn names(&self) -> Vec<&Name> {
         self.condition.names()
     }
 
@@ -214,154 +223,4 @@ impl<'de> Deserialize<'de> for Expression {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const RESEARCH: &str =
-        "MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'";
-
-    const COMPILED: &str = "the expression should compile";
-
-    #[test]
-    fn an_expression_keeps_its_text_and_compares_by_its_tree() {
-        let spaced = Expression::parse("MessageType='Order'  AND Amount>1000").expect(COMPILED);
-        assert_eq!(spaced.text(), "MessageType='Order'  AND Amount>1000");
-        assert_eq!(
-            spaced.canonical(),
-            "MessageType = 'Order' and Amount > 1000"
-        );
-        assert_eq!(
-            spaced,
-            Expression::parse("MessageType = 'Order' and Amount > 1000").expect(COMPILED)
-        );
-        assert_eq!(
-            Expression::parse(RESEARCH).expect(COMPILED).names(),
-            ["Amount", "MessageType", "header:http.x-channel"]
-        );
-        assert_eq!(Expression::everything().text(), "true");
-    }
-
-    /// `holds` decides what `evaluate` does, over every kind of condition.
-    #[test]
-    fn whether_it_holds_is_what_it_evaluates_to() {
-        struct One;
-        impl Names for One {
-            fn value(&self, name: &str) -> Option<&str> {
-                (name == "Amount").then_some("1500")
-            }
-        }
-        for text in [
-            "true",
-            "Amount > 1000",
-            "not Amount > 1000",
-            "Region = 'SE'",
-            "not Region = 'SE'",
-            "Region = 'SE' or Amount = 1500",
-            "Region = 'SE' or Amount = 1",
-            "Region = 'SE' and Amount = 1",
-            "Amount in (1, 1500)",
-            "Amount not in (1, 1500)",
-            "Amount like '15%'",
-            "Amount not like '15%'",
-            "exists Amount",
-            "exists Region",
-            "Region > 1 + 1",
-        ] {
-            let compiled = Expression::parse(text).expect(COMPILED);
-            assert_eq!(
-                compiled.holds(&One),
-                compiled.evaluate(&One).holds(),
-                "{text}"
-            );
-        }
-    }
-
-    #[test]
-    fn it_is_read_and_written_as_its_text_and_refused_when_it_does_not_compile() {
-        #[derive(Debug, Deserialize, Serialize)]
-        struct Holder {
-            filter: Expression,
-        }
-
-        let holder: Holder = toml::from_str("filter = \"Amount>1000\"")
-            .expect("a document with an expression should read");
-        assert_eq!(holder.filter.canonical(), "Amount > 1000");
-        assert_eq!(
-            toml::to_string(&holder).expect("a document with an expression should be written"),
-            "filter = \"Amount>1000\"\n"
-        );
-        let refused = toml::from_str::<Holder>("filter = \"Amount > 'x' + 1\"")
-            .expect_err("arithmetic on text should be refused");
-        assert!(refused.to_string().contains("arithmetic"), "{refused}");
-    }
-
-    #[test]
-    fn a_like_s_escape_is_read_printed_and_checked_once() {
-        let escaped = Expression::parse(r"Party LIKE 'a\_b%' ESCAPE '\'").expect(COMPILED);
-        assert_eq!(escaped.canonical(), r"Party like 'a\_b%' escape '\'");
-        assert_eq!(
-            Expression::parse(&escaped.canonical()).expect(COMPILED),
-            escaped
-        );
-        assert_ne!(
-            escaped,
-            Expression::parse(r"Party like 'a\_b%'").expect(COMPILED)
-        );
-        assert_eq!(
-            Expression::parse("escape like 'a%' and escape = 'x'")
-                .expect("a name should still be allowed to be escape")
-                .names(),
-            ["escape"]
-        );
-        for refused in [
-            r"Party like 'a\b%' escape '\'",
-            r"Party like 'a%' escape '\\'",
-            "Party like 'a%' escape ''",
-            "Party like 'a%' escape Party",
-        ] {
-            assert!(Expression::parse(refused).is_err(), "{refused}");
-        }
-        assert_eq!(
-            pattern(r"'a\_b%' escape '\'").expect("a row's pattern should parse"),
-            (Operand::Literal(Value::Text(r"a\_b%".into())), Some('\\'))
-        );
-    }
-
-    #[test]
-    fn a_prefix_matches_only_what_it_says() {
-        struct Party(&'static str);
-        impl Names for Party {
-            fn value(&self, _: &str) -> Option<&str> {
-                Some(self.0)
-            }
-        }
-        let starts = |prefix: &str| {
-            Expression::from_condition(Condition::starts_with(Operand::Name("p".into()), prefix))
-                .expect(COMPILED)
-        };
-        for (prefix, value, holds) in [
-            ("a_b", "a_bc", true),
-            ("a_b", "axbc", false),
-            ("100%", "100%-off", true),
-            ("100%", "1000", false),
-            (r"C:\in", r"C:\in\x", true),
-            (r"C:\in", r"C:xin", false),
-        ] {
-            assert_eq!(
-                starts(prefix).evaluate(&Party(value)).holds(),
-                holds,
-                "{prefix} {value}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_tree_compiles_with_its_canonical_text() {
-        const PARSED: &str = "the condition should parse";
-        let condition = parser::condition(RESEARCH).expect(PARSED);
-        let compiled = Expression::from_condition(condition).expect(COMPILED);
-        assert_eq!(compiled.text(), RESEARCH);
-        let wrong = parser::condition("1 = 'x'").expect(PARSED);
-        assert!(Expression::from_condition(wrong).is_err());
-    }
-}
+mod tests;

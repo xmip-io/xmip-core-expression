@@ -1,45 +1,57 @@
 //! What a condition compares: a name, a literal, or a value computed from
-//! them — arithmetic, `||` and `coalesce` — and its one canonical spelling.
+//! them, and its one canonical spelling.
 //!
-//! Precedence, loosest first: `||`, then `+` and `-`, then `*` and `/`, then
-//! a unary minus. Each binary operator groups to the left, so the printer
-//! puts parentheses around a right operand of the same precedence and
-//! nowhere else: `a - (b - c)` keeps them, `(a - b) - c` is `a - b - c`.
+//! Precedence is Rust's, loosest first: `+` and `-`, then `*` and `/`, then
+//! `as`, then a unary minus, then a method. Each binary operator groups to
+//! the left, so the printer puts parentheses around a right operand of the
+//! same precedence and nowhere else: `a - (b - c)` keeps them, `(a - b) - c`
+//! is `a - b - c`.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
-use super::lexer::{JOINERS, Quoted, Token, tokenize, word_character};
+use super::lexer::Quoted;
+use super::name::Name;
 use super::value::Value;
 
 /// A value in an expression, parsed once.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operand {
-    /// A name another reader answers: bare, prefixed (`header:http.x-channel`,
-    /// `party:sender`) or in double quotes.
-    Name(String),
+    /// A name another reader answers: `message.Amount`,
+    /// `stream.http.header["x-channel"]`.
+    Name(Name),
     /// A literal, of the kind its spelling says.
     Literal(Value),
-    /// `-x`, over an integer.
-    Negate(Box<Operand>),
+    /// `-x`, over a number.
+    Negate(Box<Self>),
     /// `left <operator> right`.
     Binary {
-        left: Box<Operand>,
+        left: Box<Self>,
         operator: Operator,
-        right: Box<Operand>,
+        right: Box<Self>,
     },
-    /// `coalesce(a, b, …)`: the first that has a value.
-    Coalesce(Vec<Operand>),
+    /// `format!("{}-{}", a, b)`: the text before, between and after the
+    /// values, one piece more than there are values.
+    Format {
+        pieces: Vec<String>,
+        values: Vec<Self>,
+    },
+    /// `value.or(other)`: the first of two that has a value.
+    Or { value: Box<Self>, other: Box<Self> },
+    /// `value.unwrap_or(other)`: the value, or `other` where there is none.
+    UnwrapOr { value: Box<Self>, other: Box<Self> },
+    /// `value as f64`: a number as the other kind of number.
+    Cast { value: Box<Self>, to: Type },
+    /// `value.parse::<f64>()`: text read as a kind.
+    Parse { value: Box<Self>, to: Type },
 }
 
-/// The binary operators over values.
+/// The binary operators over numbers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operator {
-    /// `||`, text joined.
-    Concat,
     Add,
     Subtract,
     Multiply,
-    /// `/`, integer division, rounding toward zero.
+    /// `/`; over two integers, rounding toward zero.
     Divide,
 }
 
@@ -48,7 +60,6 @@ impl Operator {
     #[must_use]
     pub const fn spelling(self) -> &'static str {
         match self {
-            Self::Concat => "||",
             Self::Add => "+",
             Self::Subtract => "-",
             Self::Multiply => "*",
@@ -57,128 +68,149 @@ impl Operator {
     }
 
     /// How tightly it binds: higher binds tighter.
-    pub(crate) const fn precedence(self) -> u8 {
+    const fn precedence(self) -> u8 {
         match self {
-            Self::Concat => 1,
-            Self::Add | Self::Subtract => 2,
-            Self::Multiply | Self::Divide => 3,
+            Self::Add | Self::Subtract => 1,
+            Self::Multiply | Self::Divide => 2,
         }
     }
 }
 
-/// The precedence of a unary minus and of anything that needs no
-/// parentheses at all.
-const UNARY: u8 = 4;
-const PRIMARY: u8 = 5;
+/// The kinds `as` and `.parse` name, by Rust's words.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Type {
+    /// `i64`, a whole number.
+    Integer,
+    /// `f64`, a decimal.
+    Decimal,
+    /// `bool`, a truth.
+    Boolean,
+}
 
-/// The words a bare name may not be, because the grammar reads them.
-pub const KEYWORDS: [&str; 11] = [
-    "and", "or", "not", "in", "like", "is", "null", "exists", "true", "false", "coalesce",
-];
+impl Type {
+    pub(crate) const ALL: [Self; 3] = [Self::Integer, Self::Decimal, Self::Boolean];
+
+    /// How the kind is written.
+    #[must_use]
+    pub const fn spelling(self) -> &'static str {
+        match self {
+            Self::Integer => "i64",
+            Self::Decimal => "f64",
+            Self::Boolean => "bool",
+        }
+    }
+}
+
+const CAST: u8 = 3;
+/// The precedence of a unary minus, and of what needs no parentheses at all.
+const UNARY: u8 = 4;
+pub(crate) const PRIMARY: u8 = 5;
 
 impl Operand {
     /// Every name this operand reads, in the order written.
-    pub(crate) fn collect_names<'a>(&'a self, into: &mut Vec<&'a str>) {
+    pub(crate) fn collect_names<'a>(&'a self, into: &mut Vec<&'a Name>) {
         match self {
             Self::Name(name) => into.push(name),
             Self::Literal(_) => {}
-            Self::Negate(inner) => inner.collect_names(into),
+            Self::Negate(value) | Self::Cast { value, .. } | Self::Parse { value, .. } => {
+                value.collect_names(into);
+            }
             Self::Binary { left, right, .. } => {
                 left.collect_names(into);
                 right.collect_names(into);
             }
-            Self::Coalesce(parts) => {
-                for part in parts {
-                    part.collect_names(into);
+            Self::Or { value, other } | Self::UnwrapOr { value, other } => {
+                value.collect_names(into);
+                other.collect_names(into);
+            }
+            Self::Format { values, .. } => {
+                for value in values {
+                    value.collect_names(into);
                 }
             }
         }
     }
 
+    /// Whether it reads any name.
+    pub(crate) fn reads(&self) -> bool {
+        let mut names = Vec::new();
+        self.collect_names(&mut names);
+        !names.is_empty()
+    }
+
     const fn precedence(&self) -> u8 {
         match self {
             Self::Binary { operator, .. } => operator.precedence(),
+            Self::Cast { .. } => CAST,
             Self::Negate(_) => UNARY,
             Self::Literal(Value::Integer(number)) if *number < 0 => UNARY,
+            Self::Literal(Value::Decimal(number)) if number.get().is_sign_negative() => UNARY,
             _ => PRIMARY,
         }
     }
 
     /// Written at a place that needs at least `wanted` precedence.
-    fn write_at(&self, f: &mut fmt::Formatter<'_>, wanted: u8) -> fmt::Result {
-        if self.precedence() < wanted {
-            write!(f, "({self})")
-        } else {
-            write!(f, "{self}")
-        }
+    pub(crate) fn at(&self, wanted: u8) -> impl fmt::Display {
+        fmt::from_fn(move |f| {
+            if self.precedence() < wanted {
+                write!(f, "({self})")
+            } else {
+                write!(f, "{self}")
+            }
+        })
     }
 }
 
-/// The canonical spelling: one space around a binary operator, a name bare
-/// unless it needs quotes, parentheses only where precedence needs them.
+/// The canonical spelling: one space around a binary operator, parentheses
+/// only where precedence needs them.
 impl fmt::Display for Operand {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Name(name) => write_name(f, name),
+            Self::Name(name) => write!(f, "{name}"),
             Self::Literal(value) => write!(f, "{value}"),
-            Self::Negate(inner) => {
-                f.write_str("-")?;
-                inner.write_at(f, PRIMARY)
-            }
+            // A minus directly before digits is the literal's own sign.
+            Self::Negate(value) if matches!(**value, Self::Literal(_)) => write!(f, "-({value})"),
+            Self::Negate(value) => write!(f, "-{}", value.at(PRIMARY)),
             Self::Binary {
                 left,
                 operator,
                 right,
-            } => {
-                left.write_at(f, operator.precedence())?;
-                write!(f, " {} ", operator.spelling())?;
-                right.write_at(f, operator.precedence() + 1)
+            } => write!(
+                f,
+                "{} {} {}",
+                left.at(operator.precedence()),
+                operator.spelling(),
+                right.at(operator.precedence() + 1)
+            ),
+            Self::Format { pieces, values } => {
+                let mut template = String::new();
+                for (index, piece) in pieces.iter().enumerate() {
+                    if index > 0 {
+                        template.push_str("{}");
+                    }
+                    for character in piece.chars() {
+                        template.push(character);
+                        if matches!(character, '{' | '}') {
+                            template.push(character);
+                        }
+                    }
+                }
+                write!(f, "format!({}", Quoted(&template))?;
+                for value in values {
+                    write!(f, ", {value}")?;
+                }
+                f.write_char(')')
             }
-            Self::Coalesce(parts) => write!(f, "coalesce({})", Listed(parts)),
+            Self::Or { value, other } => write!(f, "{}.or({other})", value.at(PRIMARY)),
+            Self::UnwrapOr { value, other } => {
+                write!(f, "{}.unwrap_or({other})", value.at(PRIMARY))
+            }
+            Self::Cast { value, to } => write!(f, "{} as {}", value.at(CAST), to.spelling()),
+            Self::Parse { value, to } => {
+                write!(f, "{}.parse::<{}>()", value.at(PRIMARY), to.spelling())
+            }
         }
     }
-}
-
-/// Operands written separated by `, `, as a list is.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Listed<'a>(pub(crate) &'a [Operand]);
-
-impl fmt::Display for Listed<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (index, part) in self.0.iter().enumerate() {
-            if index > 0 {
-                f.write_str(", ")?;
-            }
-            write!(f, "{part}")?;
-        }
-        Ok(())
-    }
-}
-
-/// A name bare when it lexes back as the one word it is and is no keyword;
-/// otherwise in double quotes, a double quote doubled.
-fn write_name(f: &mut fmt::Formatter<'_>, name: &str) -> fmt::Result {
-    if bare(name) {
-        f.write_str(name)
-    } else {
-        write!(f, "{}", Quoted(name, '"'))
-    }
-}
-
-fn bare(name: &str) -> bool {
-    let starts = name
-        .chars()
-        .next()
-        .is_some_and(|first| first.is_alphabetic() || first == '_');
-    starts
-        && name
-            .chars()
-            .all(|c| word_character(c) || JOINERS.contains(&c))
-        && !KEYWORDS
-            .iter()
-            .any(|keyword| keyword.eq_ignore_ascii_case(name))
-        && tokenize(name)
-            .is_ok_and(|tokens| matches!(tokens.as_slice(), [Token::Word(word)] if word == name))
 }
 
 #[cfg(test)]
@@ -186,7 +218,7 @@ mod tests {
     use super::*;
 
     fn name(text: &str) -> Operand {
-        Operand::Name(text.into())
+        Operand::Name(Name::of("message", text))
     }
 
     fn integer(number: i64) -> Operand {
@@ -202,69 +234,69 @@ mod tests {
     }
 
     #[test]
-    fn a_name_is_bare_when_it_can_be_and_quoted_when_it_cannot() {
-        assert_eq!(
-            name("header:http.x-channel").to_string(),
-            "header:http.x-channel"
-        );
-        assert_eq!(name("content:/order/id").to_string(), "content:/order/id");
-        assert_eq!(name("a b").to_string(), "\"a b\"");
-        assert_eq!(name("say \"hi\"").to_string(), "\"say \"\"hi\"\"\"");
-        assert_eq!(name("and").to_string(), "\"and\"");
-        assert_eq!(name("Null").to_string(), "\"Null\"");
-        assert_eq!(name("a-").to_string(), "\"a-\"");
-        assert_eq!(name("1a").to_string(), "\"1a\"");
-        assert_eq!(
-            name(r"regex:OrderNo:^INV-(\d+)$").to_string(),
-            r#""regex:OrderNo:^INV-(\d+)$""#
-        );
-    }
-
-    #[test]
     fn parentheses_stand_only_where_precedence_needs_them() {
         let a = || name("a");
         let b = || name("b");
         let c = || name("c");
-        let left = binary(
-            binary(a(), Operator::Subtract, b()),
-            Operator::Subtract,
-            c(),
-        );
-        assert_eq!(left.to_string(), "a - b - c");
-        let right = binary(
-            a(),
-            Operator::Subtract,
-            binary(b(), Operator::Subtract, c()),
-        );
-        assert_eq!(right.to_string(), "a - (b - c)");
-        let mixed = binary(binary(a(), Operator::Add, b()), Operator::Multiply, c());
-        assert_eq!(mixed.to_string(), "(a + b) * c");
-        let joined = binary(
-            a(),
-            Operator::Concat,
-            binary(b(), Operator::Add, integer(1)),
-        );
-        assert_eq!(joined.to_string(), "a || b + 1");
-        let negated = Operand::Negate(Box::new(binary(a(), Operator::Add, b())));
-        assert_eq!(negated.to_string(), "-(a + b)");
+        let subtract = Operator::Subtract;
+        let left = binary(binary(a(), subtract, b()), subtract, c());
+        assert_eq!(left.to_string(), "message.a - message.b - message.c");
+        let right = binary(a(), subtract, binary(b(), subtract, c()));
+        assert_eq!(right.to_string(), "message.a - (message.b - message.c)");
+        let sum = || Box::new(binary(a(), Operator::Add, b()));
+        let mixed = binary(*sum(), Operator::Multiply, c());
+        assert_eq!(mixed.to_string(), "(message.a + message.b) * message.c");
         assert_eq!(
-            binary(a(), Operator::Subtract, integer(-5)).to_string(),
-            "a - -5"
+            Operand::Negate(sum()).to_string(),
+            "-(message.a + message.b)"
         );
-        let twice = Operand::Negate(Box::new(integer(-5)));
-        assert_eq!(twice.to_string(), "-(-5)");
-        let fallback = Operand::Coalesce(vec![a(), Operand::Literal(Value::Text("x".into()))]);
-        assert_eq!(fallback.to_string(), "coalesce(a, 'x')");
+        let cast = |value| Operand::Cast {
+            value,
+            to: Type::Decimal,
+        };
+        assert_eq!(cast(sum()).to_string(), "(message.a + message.b) as f64");
+        assert_eq!(
+            binary(cast(Box::new(a())), Operator::Multiply, b()).to_string(),
+            "message.a as f64 * message.b"
+        );
+        assert_eq!(
+            binary(a(), subtract, integer(-5)).to_string(),
+            "message.a - -5"
+        );
+        assert_eq!(
+            Operand::Negate(Box::new(integer(5))).to_string(),
+            "-(5)",
+            "-5 is the literal"
+        );
+        let other = Operand::UnwrapOr {
+            value: Box::new(Operand::Or {
+                value: Box::new(a()),
+                other: Box::new(b()),
+            }),
+            other: Box::new(Operand::Literal(Value::Text("x".into()))),
+        };
+        assert_eq!(
+            other.to_string(),
+            "message.a.or(message.b).unwrap_or(\"x\")"
+        );
     }
 
     #[test]
     fn names_are_gathered_in_the_order_written() {
-        let operand = Operand::Coalesce(vec![
-            binary(name("b"), Operator::Add, name("a")),
-            Operand::Negate(Box::new(name("c"))),
-        ]);
+        let operand = Operand::Format {
+            pieces: vec!["{".into(), "-".into(), String::new()],
+            values: vec![
+                binary(name("b"), Operator::Add, name("a")),
+                Operand::Negate(Box::new(name("c"))),
+            ],
+        };
+        assert_eq!(
+            operand.to_string(),
+            "format!(\"{{{}-{}\", message.b + message.a, -message.c)"
+        );
         let mut names = Vec::new();
         operand.collect_names(&mut names);
-        assert_eq!(names, ["b", "a", "c"]);
+        let names: Vec<&str> = names.into_iter().map(Name::text).collect();
+        assert_eq!(names, ["message.b", "message.a", "message.c"]);
     }
 }

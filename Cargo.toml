@@ -16,6 +16,9 @@ path = "src/lib.rs"
 # 2026-11-28).
 path = { workspace = true }
 contract = { workspace = true }
+# What a Message Context keeps each property under, which a name of `stream`
+# or `message` reads.
+context = { workspace = true }
 # Its lexer reads through the one character reader.
 codec = { workspace = true }
 # An expression is read from and written to configuration as its text.

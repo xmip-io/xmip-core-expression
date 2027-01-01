@@ -1,23 +1,27 @@
 //! The grammar: text to a [`Condition`], once.
 //!
-//! Loosest first: `or`, `and`, `not`, then one predicate — a comparison,
-//! `[not] like`, `[not] in (…)`, `is [not] null` or `exists` — over
-//! operands, whose own precedence is `||`, `+ -`, `* /` and a unary minus.
-//! So `a or b and c` is `a or (b and c)` and `not a = 1` is `not (a = 1)`,
-//! as in SQL. Keywords are read in any case. A parenthesized `and` or `or`
-//! stays a group of its own, which is what lets a designer's group inside a
-//! group print back as it was drawn.
+//! Rust's own, loosest first: `||`, `&&`, one comparison, `+ -`, `* /`,
+//! `as`, `!` and a unary minus, and then what follows a value: its steps
+//! and its methods ([`following`]). So `a || b && c` is `a || (b && c)`, and
+//! `!` takes what stands directly after it, so a comparison under it is in
+//! parentheses. A parenthesized `&&` or `||` stays a group of its own, which
+//! is what lets a designer's group inside a group print back as it was
+//! drawn.
 //!
 //! The cursor is the path capability's, shared with `FHIRPath` (ADR-0044);
 //! the grammar is this language's.
 
+mod following;
+
 use contract::ContractError;
 use path::cursor::Cursor;
 
-use super::condition::{Comparison, Condition, ESCAPE_WORD};
+use super::condition::{Comparison, Condition};
+use super::gone;
 use super::lexer::{Token, error, tokenize};
-use super::operand::{Operand, Operator};
-use super::value::Value;
+use super::name::Name;
+use super::operand::{Operand, Operator, Type};
+use super::value::{Decimal, Value};
 
 type Tokens<'a> = Cursor<'a, Token>;
 
@@ -51,24 +55,29 @@ pub(crate) fn condition(text: &str) -> Result<Condition, ContractError> {
 /// # Errors
 /// As [`condition`], for a value.
 pub fn operand(text: &str) -> Result<Operand, ContractError> {
-    into_operand(whole(text, concatenation)?)
+    into_operand(whole(text, additive)?)
 }
 
-/// Parse `text` as values separated by commas, the list an `in` holds.
+/// Parse `text` as literals with `|` between them, what a `matches!` holds
+/// after its value, as a designer's row holds them.
 ///
 /// # Errors
-/// As [`condition`], for each value.
-pub fn operands(text: &str) -> Result<Vec<Operand>, ContractError> {
+/// As [`condition`], for each literal.
+pub fn alternatives(text: &str) -> Result<Vec<Value>, ContractError> {
     whole(text, list)
 }
 
-/// Parse `text` as a `like`'s pattern and its escape, `'a\_b%' escape
-/// '\'`, as a designer's row holds them.
+/// Parse `text` as one name.
 ///
 /// # Errors
-/// As [`condition`], or the escape is not one character in single quotes.
-pub fn pattern(text: &str) -> Result<(Operand, Option<char>), ContractError> {
-    whole(text, escaped_pattern)
+/// As [`condition`], for a name.
+pub(crate) fn name(text: &str) -> Result<Name, ContractError> {
+    match operand(text)? {
+        Operand::Name(name) => Ok(name),
+        other => Err(error(format!(
+            "{other} is no name; one is message.OrderNo, or stream.file.name"
+        ))),
+    }
 }
 
 /// `text` read by `read`, which must take every token it lexes to.
@@ -79,293 +88,235 @@ fn whole<T>(
     let tokens = tokenize(text)?;
     let mut cursor = Cursor::new("expression", &tokens);
     let read = read(&mut cursor)?;
-    finished(&cursor)?;
-    Ok(read)
-}
-
-/// A `like`'s pattern, and the character after `escape` where the word
-/// follows it: one character in single quotes, as SQL's `ESCAPE` clause
-/// takes. `escape` is a word only there, so a name may still be `escape`.
-fn escaped_pattern(cursor: &mut Tokens<'_>) -> Result<(Operand, Option<char>), ContractError> {
-    let pattern = into_operand(concatenation(cursor)?)?;
-    if !keyword(cursor, ESCAPE_WORD) {
-        return Ok((pattern, None));
-    }
-    cursor.advance(1);
-    let escape = match cursor.peek() {
-        Some(Token::Text(text)) => {
-            let mut characters = text.chars();
-            characters.next().filter(|_| characters.next().is_none())
-        }
-        _ => None,
-    }
-    .ok_or_else(|| error("escape is followed by one character in single quotes"))?;
-    cursor.advance(1);
-    Ok((pattern, Some(escape)))
-}
-
-fn finished(cursor: &Tokens<'_>) -> Result<(), ContractError> {
     match cursor.peek() {
-        None => Ok(()),
-        Some(token) => Err(error(format!("unexpected {token:?} after the expression"))),
+        None => Ok(read),
+        Some(token) => Err(error(match token {
+            Token::Word(word) if let Some(written) = gone::word(word) => {
+                format!("{token:?} is written {written}")
+            }
+            _ => format!("unexpected {token:?} after the expression"),
+        })),
     }
 }
 
-fn disjunction(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    let first = conjunction(cursor)?;
-    if !keyword(cursor, "or") {
-        return Ok(first);
-    }
-    let mut parts = vec![into_condition(first)?];
-    while keyword(cursor, "or") {
-        cursor.advance(1);
-        parts.push(into_condition(conjunction(cursor)?)?);
-    }
-    Ok(Parsed::Condition(Condition::Any(parts)))
-}
-
-fn conjunction(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    let first = negation(cursor)?;
-    if !keyword(cursor, "and") {
-        return Ok(first);
-    }
-    let mut parts = vec![into_condition(first)?];
-    while keyword(cursor, "and") {
-        cursor.advance(1);
-        parts.push(into_condition(negation(cursor)?)?);
-    }
-    Ok(Parsed::Condition(Condition::All(parts)))
-}
-
-fn negation(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    if keyword(cursor, "not") {
-        cursor.advance(1);
-        let inner = into_condition(negation(cursor)?)?;
-        return Ok(Parsed::Condition(Condition::Not(Box::new(inner))));
-    }
-    predicate(cursor)
-}
-
-fn predicate(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    if keyword(cursor, "exists") {
-        cursor.advance(1);
-        let value = into_operand(concatenation(cursor)?)?;
-        return Ok(Parsed::Condition(Condition::Exists(value)));
-    }
-
-    let left = concatenation(cursor)?;
-    let negated = keyword(cursor, "not");
-    if negated {
+/// Take `sign` if it is next.
+fn eat(cursor: &mut Tokens<'_>, sign: &'static str) -> bool {
+    let found = cursor.peek() == Some(&Token::Sign(sign));
+    if found {
         cursor.advance(1);
     }
-    let condition = if let Some(comparison) = comparison(cursor.peek()).filter(|_| !negated) {
-        cursor.advance(1);
-        Condition::Compare {
-            left: into_operand(left)?,
-            comparison,
-            right: into_operand(concatenation(cursor)?)?,
-        }
-    } else if keyword(cursor, "like") {
-        cursor.advance(1);
-        let (pattern, escape) = escaped_pattern(cursor)?;
-        Condition::Like {
-            value: into_operand(left)?,
-            pattern,
-            negated,
-            escape,
-        }
-    } else if keyword(cursor, "in") {
-        cursor.advance(1);
-        expect(cursor, &Token::OpenParen, "after in")?;
-        let list = list(cursor)?;
-        expect(cursor, &Token::CloseParen, "after the list in holds")?;
-        Condition::In {
-            value: into_operand(left)?,
-            list,
-            negated,
-        }
-    } else if negated {
-        return Err(error("not after a value is followed by like or in"));
-    } else if keyword(cursor, "is") {
-        cursor.advance(1);
-        null_test(cursor, into_operand(left)?)?
-    } else {
-        return Ok(left);
-    };
-    Ok(Parsed::Condition(condition))
+    found
 }
 
-/// `is null` and `is not null`, read as `not exists` and `exists`.
-fn null_test(cursor: &mut Tokens<'_>, value: Operand) -> Result<Condition, ContractError> {
-    let not = keyword(cursor, "not");
-    if not {
-        cursor.advance(1);
+fn expect(cursor: &mut Tokens<'_>, sign: &'static str, why: &str) -> Result<(), ContractError> {
+    if eat(cursor, sign) {
+        return Ok(());
     }
-    if !keyword(cursor, "null") {
-        return Err(error(format!(
-            "is is followed by null or not null, not {}",
-            found(cursor.peek())
-        )));
-    }
-    cursor.advance(1);
-    let exists = Condition::Exists(value);
-    Ok(if not {
-        exists
-    } else {
-        Condition::Not(Box::new(exists))
-    })
-}
-
-fn comparison(token: Option<&Token>) -> Option<Comparison> {
-    Some(match token? {
-        Token::Equal => Comparison::Equal,
-        Token::NotEqual => Comparison::NotEqual,
-        Token::Less => Comparison::Less,
-        Token::LessOrEqual => Comparison::LessOrEqual,
-        Token::Greater => Comparison::Greater,
-        Token::GreaterOrEqual => Comparison::GreaterOrEqual,
-        _ => return None,
-    })
-}
-
-/// One precedence level of binary operators over values, left to right.
-fn binary(
-    cursor: &mut Tokens<'_>,
-    operators: &[(Token, Operator)],
-    tighter: fn(&mut Tokens<'_>) -> Result<Parsed, ContractError>,
-) -> Result<Parsed, ContractError> {
-    let mut left = tighter(cursor)?;
-    while let Some((_, operator)) = operators
-        .iter()
-        .find(|(token, _)| cursor.peek() == Some(token))
-    {
-        cursor.advance(1);
-        let right = into_operand(tighter(cursor)?)?;
-        left = Parsed::Operand(Operand::Binary {
-            left: Box::new(into_operand(left)?),
-            operator: *operator,
-            right: Box::new(right),
-        });
-    }
-    Ok(left)
-}
-
-fn concatenation(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    binary(cursor, &[(Token::Concat, Operator::Concat)], additive)
-}
-
-fn additive(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    let operators = [
-        (Token::Plus, Operator::Add),
-        (Token::Minus, Operator::Subtract),
-    ];
-    binary(cursor, &operators, multiplicative)
-}
-
-fn multiplicative(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    let operators = [
-        (Token::Star, Operator::Multiply),
-        (Token::Slash, Operator::Divide),
-    ];
-    binary(cursor, &operators, unary)
-}
-
-/// A minus. Directly before digits it is the literal's sign, so `-5` is one
-/// integer and the smallest integer there is can be written.
-fn unary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    if cursor.peek() != Some(&Token::Minus) {
-        return primary(cursor);
-    }
-    cursor.advance(1);
-    if let Some(Token::Integer(digits)) = cursor.peek() {
-        cursor.advance(1);
-        let number = 0i64
-            .checked_sub_unsigned(*digits)
-            .ok_or_else(|| error(format!("-{digits} is too small for an integer")))?;
-        return Ok(Parsed::Operand(Operand::Literal(Value::Integer(number))));
-    }
-    let inner = into_operand(unary(cursor)?)?;
-    Ok(Parsed::Operand(Operand::Negate(Box::new(inner))))
-}
-
-#[expect(
-    clippy::map_err_ignore,
-    reason = "a TryFromIntError says the digits are past the integer, as the refusal does"
-)]
-fn primary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
-    let literal = |value| Ok(Parsed::Operand(Operand::Literal(value)));
-    match cursor.take() {
-        Some(Token::OpenParen) => {
-            let inner = disjunction(cursor)?;
-            expect(cursor, &Token::CloseParen, "to close the parenthesis")?;
-            Ok(inner)
-        }
-        Some(Token::Text(text)) => literal(Value::Text(text.clone())),
-        Some(Token::Integer(digits)) => {
-            let number = i64::try_from(*digits)
-                .map_err(|_| error(format!("{digits} is too large for an integer")))?;
-            literal(Value::Integer(number))
-        }
-        Some(Token::Quoted(name)) => Ok(Parsed::Operand(Operand::Name(name.clone()))),
-        Some(Token::Word(word)) => word_operand(cursor, word),
-        other => Err(error(format!("expected a value, found {}", found(other)))),
-    }
-}
-
-fn word_operand(cursor: &mut Tokens<'_>, word: &str) -> Result<Parsed, ContractError> {
-    let is = |keyword: &str| word.eq_ignore_ascii_case(keyword);
-    if is("true") || is("false") {
-        return Ok(Parsed::Operand(Operand::Literal(Value::Boolean(is(
-            "true",
-        )))));
-    }
-    if is("coalesce") {
-        expect(cursor, &Token::OpenParen, "after coalesce")?;
-        let parts = list(cursor)?;
-        expect(cursor, &Token::CloseParen, "to close coalesce")?;
-        return Ok(Parsed::Operand(Operand::Coalesce(parts)));
-    }
-    if is("null") {
-        return Err(error(
-            "null is not a value; ask `exists X` or `X is null` of a name",
-        ));
-    }
-    if super::operand::KEYWORDS.iter().any(|keyword| is(keyword)) {
-        return Err(error(format!("expected a value, found '{word}'")));
-    }
-    Ok(Parsed::Operand(Operand::Name(word.to_string())))
-}
-
-/// One or more values separated by commas.
-fn list(cursor: &mut Tokens<'_>) -> Result<Vec<Operand>, ContractError> {
-    let mut items = vec![into_operand(concatenation(cursor)?)?];
-    while cursor.peek() == Some(&Token::Comma) {
-        cursor.advance(1);
-        items.push(into_operand(concatenation(cursor)?)?);
-    }
-    Ok(items)
-}
-
-fn expect(cursor: &mut Tokens<'_>, token: &Token, why: &str) -> Result<(), ContractError> {
-    match cursor.take() {
-        Some(found) if found == token => Ok(()),
-        other => Err(error(format!(
-            "expected {token:?} {why}, found {}",
-            found(other)
-        ))),
-    }
+    Err(error(format!(
+        "expected '{sign}' {why}, found {}",
+        found(cursor.peek())
+    )))
 }
 
 fn found(token: Option<&Token>) -> String {
     token.map_or_else(|| "the end".to_string(), |token| format!("{token:?}"))
 }
 
-fn keyword(cursor: &Tokens<'_>, word: &str) -> bool {
-    matches!(cursor.peek(), Some(Token::Word(found)) if found.eq_ignore_ascii_case(word))
+/// Parts of a group with `sign` between them, or the one part there is.
+fn group(
+    cursor: &mut Tokens<'_>,
+    sign: &'static str,
+    tighter: fn(&mut Tokens<'_>) -> Result<Parsed, ContractError>,
+    gathered: fn(Vec<Condition>) -> Condition,
+) -> Result<Parsed, ContractError> {
+    let first = tighter(cursor)?;
+    if cursor.peek() != Some(&Token::Sign(sign)) {
+        return Ok(first);
+    }
+    let mut parts = vec![into_condition(first)?];
+    while eat(cursor, sign) {
+        parts.push(into_condition(tighter(cursor)?)?);
+    }
+    Ok(Parsed::Condition(gathered(parts)))
+}
+
+fn disjunction(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    group(cursor, "||", conjunction, Condition::Any)
+}
+
+fn conjunction(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    group(cursor, "&&", comparison, Condition::All)
+}
+
+/// One comparison: what it gives is not compared again.
+fn comparison(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    let left = additive(cursor)?;
+    let Some(comparison) = Comparison::ALL
+        .into_iter()
+        .find(|comparison| cursor.peek() == Some(&Token::Sign(comparison.spelling())))
+    else {
+        return Ok(left);
+    };
+    cursor.advance(1);
+    Ok(Parsed::Condition(Condition::Compare {
+        left: into_operand(left)?,
+        comparison,
+        right: into_operand(additive(cursor)?)?,
+    }))
+}
+
+/// One precedence level of binary operators over values, left to right.
+fn binary(
+    cursor: &mut Tokens<'_>,
+    operators: [Operator; 2],
+    tighter: fn(&mut Tokens<'_>) -> Result<Parsed, ContractError>,
+) -> Result<Parsed, ContractError> {
+    let mut left = tighter(cursor)?;
+    while let Some(operator) = operators
+        .into_iter()
+        .find(|operator| cursor.peek() == Some(&Token::Sign(operator.spelling())))
+    {
+        cursor.advance(1);
+        let right = into_operand(tighter(cursor)?)?;
+        left = Parsed::Operand(Operand::Binary {
+            left: Box::new(into_operand(left)?),
+            operator,
+            right: Box::new(right),
+        });
+    }
+    Ok(left)
+}
+
+fn additive(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    binary(cursor, [Operator::Add, Operator::Subtract], multiplicative)
+}
+
+fn multiplicative(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    binary(cursor, [Operator::Multiply, Operator::Divide], cast)
+}
+
+fn cast(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    let mut value = unary(cursor)?;
+    while matches!(cursor.peek(), Some(Token::Word(word)) if word == "as") {
+        cursor.advance(1);
+        value = Parsed::Operand(Operand::Cast {
+            value: Box::new(into_operand(value)?),
+            to: kind(cursor)?,
+        });
+    }
+    Ok(value)
+}
+
+/// The kind `as` or `.parse` names.
+fn kind(cursor: &mut Tokens<'_>) -> Result<Type, ContractError> {
+    let named = cursor.take();
+    Type::ALL
+        .into_iter()
+        .find(|kind| matches!(named, Some(Token::Word(word)) if word == kind.spelling()))
+        .ok_or_else(|| error(format!("expected i64, f64 or bool, found {}", found(named))))
+}
+
+/// `!`, or a minus. A minus directly before digits is the literal's sign,
+/// so `-5` is one integer and the smallest integer there is can be written.
+fn unary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    if eat(cursor, "!") {
+        return match unary(cursor)? {
+            Parsed::Condition(inner) => Ok(Parsed::Condition(Condition::Not(Box::new(inner)))),
+            Parsed::Operand(Operand::Literal(value @ Value::Boolean(_))) => {
+                let inner = into_condition(Parsed::Operand(Operand::Literal(value)))?;
+                Ok(Parsed::Condition(Condition::Not(Box::new(inner))))
+            }
+            Parsed::Operand(value) => Err(error(format!(
+                "! takes the condition directly after it, and {value} is a value; a comparison \
+                 is in parentheses, as in !({value} == 1)"
+            ))),
+        };
+    }
+    if !eat(cursor, "-") {
+        return following::value(cursor);
+    }
+    let literal = |value| Ok(Parsed::Operand(Operand::Literal(value)));
+    match cursor.peek() {
+        Some(Token::Integer(digits)) => {
+            cursor.advance(1);
+            let number = 0i64
+                .checked_sub_unsigned(*digits)
+                .ok_or_else(|| error(format!("-{digits} is too small for an integer")))?;
+            literal(Value::Integer(number))
+        }
+        Some(Token::Decimal(number)) => {
+            cursor.advance(1);
+            let negative = Decimal::new(-number.get())
+                .ok_or_else(|| error(format!("-{number} is too small for a decimal")))?;
+            literal(Value::Decimal(negative))
+        }
+        _ => {
+            let inner = into_operand(unary(cursor)?)?;
+            Ok(Parsed::Operand(Operand::Negate(Box::new(inner))))
+        }
+    }
+}
+
+/// A value that stands alone: a parenthesis, a literal, a name, `matches!`
+/// or `format!`.
+fn primary(cursor: &mut Tokens<'_>) -> Result<Parsed, ContractError> {
+    match cursor.peek() {
+        Some(Token::Sign("(")) => {
+            cursor.advance(1);
+            let inner = disjunction(cursor)?;
+            expect(cursor, ")", "to close the parenthesis")?;
+            Ok(inner)
+        }
+        Some(Token::Word(word)) if word != "true" && word != "false" => {
+            cursor.advance(1);
+            following::word(cursor, word)
+        }
+        _ => literal(cursor).map(|value| Parsed::Operand(Operand::Literal(value))),
+    }
+}
+
+/// Text, a number or a truth.
+#[expect(
+    clippy::map_err_ignore,
+    reason = "a TryFromIntError says the digits are past the integer, as the refusal does"
+)]
+fn literal(cursor: &mut Tokens<'_>) -> Result<Value, ContractError> {
+    match cursor.take() {
+        Some(Token::Text(text)) => Ok(Value::Text(text.clone())),
+        Some(Token::Integer(digits)) => i64::try_from(*digits)
+            .map(Value::Integer)
+            .map_err(|_| error(format!("{digits} is too large for an integer"))),
+        Some(Token::Decimal(number)) => Ok(Value::Decimal(*number)),
+        Some(Token::Word(word)) if word == "true" || word == "false" => {
+            Ok(Value::Boolean(word == "true"))
+        }
+        other => Err(error(format!("expected a value, found {}", found(other)))),
+    }
+}
+
+/// One or more literals with `|` between them.
+fn list(cursor: &mut Tokens<'_>) -> Result<Vec<Value>, ContractError> {
+    let mut list = Vec::new();
+    loop {
+        let at = cursor.peek();
+        match unary(cursor)? {
+            Parsed::Operand(Operand::Literal(value)) => list.push(value),
+            _ => {
+                return Err(error(format!(
+                    "matches! compares with values written out, and {} opens none; compare with \
+                     what is read by ==, and || between them",
+                    found(at)
+                )));
+            }
+        }
+        if !eat(cursor, "|") {
+            return Ok(list);
+        }
+    }
 }
 
 /// A parsed part where a condition belongs. `true` and `false` are the
-/// empty `and` and the empty `or`; any other value is refused, because a
+/// empty `&&` and the empty `||`; any other value is refused, because a
 /// condition compares it.
 fn into_condition(parsed: Parsed) -> Result<Condition, ContractError> {
     match parsed {
@@ -373,7 +324,7 @@ fn into_condition(parsed: Parsed) -> Result<Condition, ContractError> {
         Parsed::Operand(Operand::Literal(Value::Boolean(true))) => Ok(Condition::All(Vec::new())),
         Parsed::Operand(Operand::Literal(Value::Boolean(false))) => Ok(Condition::Any(Vec::new())),
         Parsed::Operand(value) => Err(error(format!(
-            "{value} is a value where a condition belongs; compare it, as in {value} = true"
+            "{value} is a value where a condition belongs; compare it, as in {value} == true"
         ))),
     }
 }
@@ -389,122 +340,4 @@ fn into_operand(parsed: Parsed) -> Result<Operand, ContractError> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::assert_matches;
-
-    const PARSED: &str = "the condition should parse";
-
-    fn parsed(text: &str) -> String {
-        condition(text).expect(PARSED).to_string()
-    }
-
-    fn refused(text: &str) -> String {
-        condition(text)
-            .expect_err("what the grammar does not have should be refused")
-            .message
-    }
-
-    #[test]
-    fn the_research_filter_reads_and_prints_back_as_written() {
-        let filter =
-            "MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'";
-        let read = condition(filter).expect(PARSED);
-        let Condition::All(parts) = &read else {
-            panic!("an and at the top: {read:?}");
-        };
-        assert_eq!(parts.len(), 3);
-        assert_matches!(parts[1], Condition::Not(_));
-        assert_eq!(read.to_string(), filter);
-    }
-
-    #[test]
-    fn precedence_is_sql_s() {
-        assert_eq!(
-            parsed("a = 1 or b = 2 and c = 3"),
-            "a = 1 or (b = 2 and c = 3)"
-        );
-        assert_eq!(
-            parsed("(a = 1 or b = 2) and c = 3"),
-            "(a = 1 or b = 2) and c = 3"
-        );
-        assert_eq!(parsed("not a = 1 and b = 2"), "not a = 1 and b = 2");
-        assert_eq!(parsed("not (a = 1 and b = 2)"), "not (a = 1 and b = 2)");
-        assert_eq!(parsed("a + b * c = 7"), "a + b * c = 7");
-        assert_eq!(parsed("(a + b) * c = 7"), "(a + b) * c = 7");
-        assert_eq!(parsed("a || b + 1 = 'x2'"), "a || b + 1 = 'x2'");
-        assert_eq!(parsed("a - (b - c) = 0"), "a - (b - c) = 0");
-        assert_eq!(parsed("-a = -5"), "-a = -5");
-        assert_eq!(
-            parsed("a = -9223372036854775808"),
-            "a = -9223372036854775808"
-        );
-    }
-
-    #[test]
-    fn a_group_in_parentheses_stays_a_group_and_a_chain_is_one() {
-        let nested = condition("a = 1 and (b = 2 and c = 3)").expect(PARSED);
-        assert_matches!(&nested, Condition::All(parts) if parts.len() == 2);
-        let flat = condition("a = 1 and b = 2 and c = 3").expect(PARSED);
-        assert_matches!(&flat, Condition::All(parts) if parts.len() == 3);
-        assert_eq!(nested.to_string(), "a = 1 and (b = 2 and c = 3)");
-    }
-
-    #[test]
-    fn other_spellings_read_as_the_canonical_one() {
-        assert_eq!(parsed("A != 1"), "A <> 1");
-        assert_eq!(
-            parsed("A IS NOT NULL AND B is null"),
-            "exists A and not exists B"
-        );
-        assert_eq!(
-            parsed("NOT a LIKE 'x%' OR a NOT LIKE '%y'"),
-            "not a like 'x%' or a not like '%y'"
-        );
-        assert_eq!(parsed("a Not In ( 1,2 )"), "a not in (1, 2)");
-        assert_eq!(parsed("COALESCE(a,'x') = 'x'"), "coalesce(a, 'x') = 'x'");
-        assert_eq!(parsed("TRUE"), "true");
-        assert_eq!(parsed("(false)"), "false");
-        assert_eq!(parsed("\"Amount\" > 1"), "Amount > 1");
-        assert_eq!(parsed("a = - 5"), "a = -5");
-    }
-
-    #[test]
-    fn a_value_where_a_condition_belongs_and_the_reverse_are_refused() {
-        assert_eq!(
-            refused("Urgent"),
-            "expression: Urgent is a value where a condition belongs; compare it, as in \
-             Urgent = true"
-        );
-        assert!(refused("a = 1 and b").contains("b is a value"));
-        assert!(refused("(a = 1) = true").contains("is a condition where a value belongs"));
-        assert!(refused("exists (a = 1)").contains("where a value belongs"));
-    }
-
-    #[test]
-    fn what_the_grammar_does_not_have_is_refused() {
-        assert!(refused("").contains("needs a condition"));
-        assert!(refused("a =").contains("found the end"));
-        assert!(refused("a = 1 b = 2").contains("unexpected 'b'"));
-        assert!(refused("(a = 1").contains("expected ')'"));
-        assert!(refused("a = null").contains("null is not a value"));
-        assert!(refused("a is 1").ends_with("null or not null, not 1"));
-        assert!(refused("a is").ends_with("null or not null, not the end"));
-        assert!(refused("a not = 1").contains("like or in"));
-        assert!(refused("a in 1").contains("expected '('"));
-        assert!(refused("and = 1").contains("found 'and'"));
-        assert!(refused("a = 9223372036854775808").contains("too large"));
-        assert!(refused("a = -9223372036854775809").contains("too small"));
-        assert!(refused("length(a) = 1").contains("unexpected '('"));
-    }
-
-    #[test]
-    fn a_value_and_a_list_parse_on_their_own() {
-        let value = operand("a || 'x'").expect("a value should parse");
-        assert_eq!(value.to_string(), "a || 'x'");
-        assert!(operand("a = 1").is_err());
-        let list = operands("'EU', 'US'").expect("a list should parse");
-        assert_eq!(list.len(), 2);
-        assert!(operands("").is_err());
-    }
-}
+mod tests;

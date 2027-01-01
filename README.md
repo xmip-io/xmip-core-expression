@@ -9,29 +9,53 @@ rows and the runtime, while it uses path (ADR-0066, amendment 2026-11-28;
 the owner, 2026-11-28: *Expression is expression, used by routing forming a
 subscription*). Who depends on it is `architecture.toml`'s to say.
 
-```text
-MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'
+```rust
+message.MessageType == "Order" && !(message.Amount > 1000) && stream.http.header["x-channel"] == "web"
 ```
 
-Shaped like the WHERE clause of SQL (Structured Query Language) and
-deliberately small: names bare with
-their source's prefix, or in double quotes; text in single quotes, a quote
-doubled; 64-bit integers and `true`/`false`, no decimals; `=`, `<>` (`!=`
-reads as it, `==` is refused), `<`, `<=`, `>`, `>=`, `[not] like` (with SQL's
-`escape 'c'`; `Condition::starts_with` writes a prefix that matches only as
-written), `[not] in (…)`, `exists` (and `is [not] null`), `and`, `or`,
-`not`; `||`, `+ - * /` and `coalesce`. No loops, no functions of the user's
-own, no input or output.
+Written as Rust writes it (ADR-0046, amendments 2026-12-30 and 2026-12-31;
+the owner, 2026-12-31: *it should be stream, message, journey. Context
+properties belong where they belong*) and deliberately small. Each name
+says what holds the value:
+
+| Name | What it reads |
+| --- | --- |
+| `stream.file.name`, `stream.http.header["x-channel"]`, `stream.party.sender` | how the Xmip Stream came, and from whom |
+| `message.Amount`, `message["Ship To"]` | a property of the Xmip Message, what Promotion added among them |
+| `message.edi("UNH/2/1")`, `message.section[1].xpath("/Order/Total")` | a path into its content |
+| `message.size`, `message.section[0].contract` | what the Xmip Message is |
+| `journey.subscription`, `journey.send_port`, `journey.depth` | the Xmip Journey it is on, in a Work Process and a Correlation's key |
+| `workprocess.Delivered` | a value the Work Process's Instance keeps |
+
+A word alone is no name. What may be done with one:
+
+- **Comparing**: `==`, `!=`, `<`, `<=`, `>`, `>=`, `&&`, `||`, `!`,
+  parentheses and `matches!(message.Country, "SE" | "NO")`, which takes
+  literals.
+- **Text**, in double quotes or raw as `r"…"`: `.starts_with("INV")`,
+  `.ends_with(".xml")`, `.contains("urgent")`, `.regex(r"^INV-(\d+)$")` and
+  `format!("{}-{}", message.Country, message.Number)`.
+- **What may be missing**: `.is_some()`, `.is_none()`, `.or(message.Nick)`
+  and `.unwrap_or("EU")`. Nobody unwraps first: what is missing makes a
+  comparison unknown, and unknown does not match.
+- **Numbers**: `1_000`, `1000.50`, `+ - * /`, `as i64`, `as f64` and
+  `.parse::<f64>()`. A decimal is an `f64`: right for comparing an amount,
+  not exact for adding amounts up.
+
+No loops, no functions of the user's own, no input or output. A form of SQL
+(Structured Query Language) is refused with the one there is: `and` with
+`&&`, `=` with `==`.
 
 `Expression::parse` parses once and checks every part's kind — a name takes
-the kind of what it meets, so `Amount > 1000` reads Amount as an integer —
-and `evaluate` decides the tree over any `Names` without parsing again, in
-SQL's three truths: a value that is not there is *unknown* with its reason,
+the kind of what it meets, so `message.Amount > 1000` reads a number — and
+`evaluate` decides the tree over any `Names` without parsing again, in three
+truths: a value that is not there is *unknown* with its reason,
 never a silent false. `Computed` is a value on its own, compiled and checked
 the same way. A `Condition` prints as the one canonical spelling a designer
 writes back; an `Expression` keeps the text it was read from, and is read
 from and written to configuration as that text. Measured on a release
-build: the line above compiles in about 6 µs and is decided in under 2 µs.
+build, 2027-01-01: the line above compiles in about 3 µs and is decided in
+about 0.1 µs.
 
 ## Responsibility
 
@@ -46,10 +70,10 @@ build: the line above compiles in about 6 µs and is decided in under 2 µs.
 
 - **Where a name's value comes from.** A reader hands the text through
   `Names`: route's promoted properties, an attribute rule's attributes, a
-  Work Process Instance's values. Which source reads a prefixed name is
-  route's (`route::promote`, ADR-0046).
+  Work Process Instance's values. Which technology reads a name is route's (`route::compile`,
+  ADR-0046).
 - **Addressing content.** A Path is `xmip-core-path`'s and its
-  technologies'; a filter's `content:` name is a Path compiled by path's
+  technologies'; a filter's `message.edi("…")` is a Path compiled by path's
   engine in route's `content` technology, never here.
 - **A route technology.** There is none for this language: a filter is
   itself one expression (ADR-0046, amendment 2026-09-26).

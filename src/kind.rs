@@ -5,14 +5,14 @@
 //!
 //! A name has no kind of its own: what it reads is text off the wire, and it
 //! takes the kind of what it meets — the literal it is compared with, the
-//! arithmetic it is part of. Only parts whose kind is known can disagree.
+//! arithmetic it is part of. Only parts whose kind is known can disagree,
+//! and an integer and a decimal disagree as they do in Rust.
 
 use contract::ContractError;
 
 use super::condition::Condition;
 use super::lexer::error;
-use super::operand::{Operand, Operator};
-use super::reading::pieces;
+use super::operand::{Operand, Type};
 use super::value::Value;
 
 /// What a part of an expression is known to be.
@@ -20,6 +20,9 @@ use super::value::Value;
 enum Kind {
     Text,
     Integer,
+    Decimal,
+    /// Arithmetic over names alone: whichever number they read as.
+    Number,
     Boolean,
     /// A name, or what is made of names alone: read as whatever it meets.
     Unknown,
@@ -30,6 +33,7 @@ impl Kind {
         match value {
             Value::Text(_) => Self::Text,
             Value::Integer(_) => Self::Integer,
+            Value::Decimal(_) => Self::Decimal,
             Value::Boolean(_) => Self::Boolean,
         }
     }
@@ -38,6 +42,8 @@ impl Kind {
         match self {
             Self::Text => "text",
             Self::Integer => "an integer",
+            Self::Decimal => "a decimal",
+            Self::Number => "a number",
             Self::Boolean => "a boolean",
             Self::Unknown => "a name",
         }
@@ -46,7 +52,10 @@ impl Kind {
     /// The kind two parts share, when they can meet.
     fn meet(self, other: Self) -> Option<Self> {
         match (self, other) {
-            (Self::Unknown, known) | (known, Self::Unknown) => Some(known),
+            (Self::Unknown, known)
+            | (known, Self::Unknown)
+            | (Self::Number, known @ (Self::Integer | Self::Decimal))
+            | (known @ (Self::Integer | Self::Decimal), Self::Number) => Some(known),
             (left, right) if left == right => Some(left),
             _ => None,
         }
@@ -56,9 +65,9 @@ impl Kind {
 /// Check every part of `condition` against what meets it.
 ///
 /// # Errors
-/// Two parts whose kinds cannot meet, arithmetic on what is not an integer,
-/// `like` on what is not text, or an order asked of booleans — each said
-/// with the part it is about.
+/// Two parts whose kinds cannot meet, arithmetic on what is no number, a
+/// question of text asked of what is none, an order asked of booleans, or a
+/// comparison that reads nothing — each said with the part it is about.
 pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
     match condition {
         Condition::All(parts) | Condition::Any(parts) => parts.iter().try_for_each(check),
@@ -72,34 +81,36 @@ pub(crate) fn check(condition: &Condition) -> Result<(), ContractError> {
             if comparison.orders() && kind == Kind::Boolean {
                 return Err(error(format!("{condition}: a boolean has no order")));
             }
-            Ok(())
+            read(condition, &[left, right])
         }
-        Condition::Like {
-            value,
-            pattern,
-            escape,
-            ..
-        } => {
+        Condition::Holds { value, part, .. } => {
             textual(condition, kind(value)?)?;
-            textual(condition, kind(pattern)?)?;
-            // A pattern written as text has its escapes checked here, once;
-            // one read off a name is checked as it is read.
-            match pattern {
-                Operand::Literal(Value::Text(text)) => pieces(text, *escape)
-                    .map(|_| ())
-                    .map_err(|why| error(format!("{condition}: {why}"))),
-                _ => Ok(()),
-            }
+            textual(condition, kind(part)?)?;
+            read(condition, &[value])
         }
-        Condition::In { value, list, .. } => {
+        Condition::Matches { value, list } => {
             let mut shared = kind(value)?;
             for item in list {
-                shared = meet(condition, shared, kind(item)?)?;
+                shared = meet(condition, shared, Kind::of(item))?;
             }
-            Ok(())
+            read(condition, &[value])
         }
-        Condition::Exists(value) => kind(value).map(|_| ()),
+        Condition::Present { value, .. } => {
+            kind(value)?;
+            read(condition, &[value])
+        }
     }
+}
+
+/// Refuse a condition none of whose `operands` reads a name: it says the
+/// same of every Message, so it is a slip, a name in quotes among them.
+fn read(condition: &Condition, operands: &[&Operand]) -> Result<(), ContractError> {
+    if operands.iter().any(|operand| operand.reads()) {
+        return Ok(());
+    }
+    Err(error(format!(
+        "{condition} reads nothing, so it says the same of every Message; true and false say that"
+    )))
 }
 
 /// Check every part of `operand`, a value on its own ([`super::Computed`]).
@@ -112,8 +123,16 @@ pub(crate) fn value(operand: &Operand) -> Result<(), ContractError> {
 
 fn meet(part: &impl std::fmt::Display, left: Kind, right: Kind) -> Result<Kind, ContractError> {
     left.meet(right).ok_or_else(|| {
+        let numbers = [left, right]
+            .iter()
+            .all(|kind| matches!(kind, Kind::Integer | Kind::Decimal));
+        let say = if numbers {
+            "; write 1.0 for 1, or `as f64` after the integer"
+        } else {
+            ""
+        };
         error(format!(
-            "{part}: {} is compared with {}",
+            "{part}: {} meets {}{say}",
             left.word(),
             right.word()
         ))
@@ -124,7 +143,8 @@ fn textual(part: &Condition, kind: Kind) -> Result<(), ContractError> {
     match kind {
         Kind::Text | Kind::Unknown => Ok(()),
         other => Err(error(format!(
-            "{part}: like reads text, not {}",
+            "{part}: {} reads text, not {}",
+            part.operator().unwrap_or_default(),
             other.word()
         ))),
     }
@@ -134,35 +154,45 @@ fn kind(operand: &Operand) -> Result<Kind, ContractError> {
     match operand {
         Operand::Name(_) => Ok(Kind::Unknown),
         Operand::Literal(value) => Ok(Kind::of(value)),
-        Operand::Negate(inner) => integer(operand, kind(inner)?),
-        Operand::Binary {
-            left,
-            operator: Operator::Concat,
-            right,
-        } => {
-            kind(left)?;
-            kind(right)?;
+        Operand::Negate(inner) => number(operand, kind(inner)?),
+        Operand::Binary { left, right, .. } => {
+            let left = number(operand, kind(left)?)?;
+            let right = number(operand, kind(right)?)?;
+            meet(operand, left, right)
+        }
+        Operand::Format { values, .. } => {
+            values.iter().try_for_each(value)?;
             Ok(Kind::Text)
         }
-        Operand::Binary { left, right, .. } => {
-            integer(operand, kind(left)?)?;
-            integer(operand, kind(right)?)
+        Operand::Or { value, other } | Operand::UnwrapOr { value, other } => {
+            meet(operand, kind(value)?, kind(other)?)
         }
-        Operand::Coalesce(parts) => {
-            let mut shared = Kind::Unknown;
-            for part in parts {
-                shared = meet(operand, shared, kind(part)?)?;
-            }
-            Ok(shared)
-        }
+        Operand::Cast { value, to } => match (number(operand, kind(value)?)?, to) {
+            (_, Type::Integer) => Ok(Kind::Integer),
+            (_, Type::Decimal) => Ok(Kind::Decimal),
+            (_, Type::Boolean) => Err(error(format!("{operand}: a number is no boolean"))),
+        },
+        Operand::Parse { value, to } => match kind(value)? {
+            Kind::Text | Kind::Unknown => Ok(match to {
+                Type::Integer => Kind::Integer,
+                Type::Decimal => Kind::Decimal,
+                Type::Boolean => Kind::Boolean,
+            }),
+            other => Err(error(format!(
+                "{operand}: parse reads text, not {}",
+                other.word()
+            ))),
+        },
     }
 }
 
-fn integer(part: &Operand, kind: Kind) -> Result<Kind, ContractError> {
+/// `kind` as a number, where it is one or a name that may read as one.
+fn number(part: &Operand, kind: Kind) -> Result<Kind, ContractError> {
     match kind {
-        Kind::Integer | Kind::Unknown => Ok(Kind::Integer),
+        Kind::Integer | Kind::Decimal | Kind::Number => Ok(kind),
+        Kind::Unknown => Ok(Kind::Number),
         other => Err(error(format!(
-            "{part}: arithmetic is over integers, not {}",
+            "{part}: arithmetic is over numbers, not {}",
             other.word()
         ))),
     }
@@ -185,16 +215,22 @@ mod tests {
     #[test]
     fn a_name_takes_the_kind_of_what_it_meets() {
         for sound in [
-            "Amount > 1000",
-            "Urgent = true",
-            "MessageType = 'Order'",
-            "A = B",
-            "Amount + 1 > Limit",
-            "Id || '-' || 1 = 'x-1'",
-            "coalesce(A, B, 'none') = 'none'",
-            "Region in ('EU', 'US', Home)",
-            "Customer like 'EU%' and exists Note",
-            "-Amount < 0",
+            "x.Amount > 1000",
+            "x.Amount > 1000.5",
+            "x.Urgent == true",
+            "x.MessageType == \"Order\"",
+            "x.A == x.B",
+            "x.Amount + 1 > x.Limit",
+            "x.A * x.B > 1.5 && x.A * x.B > 1",
+            "x.Lines as f64 * 1.25 > 10.0",
+            "x.Total.parse::<f64>() as i64 == 10",
+            "format!(\"{}-{}\", x.Id, 1) == \"x-1\"",
+            "x.A.or(x.B).unwrap_or(\"none\") == \"none\"",
+            "matches!(x.Region, \"EU\" | \"US\")",
+            "x.Customer.starts_with(\"EU\") && x.Note.is_some()",
+            "x.Customer.ends_with(x.Suffix)",
+            "-x.Amount < 0",
+            "true",
         ] {
             assert_eq!(checked(sound), Ok(()), "{sound}");
         }
@@ -202,30 +238,44 @@ mod tests {
 
     #[test]
     fn parts_that_cannot_meet_are_refused_with_the_part() {
-        assert_eq!(
-            checked("1 = 'x'"),
-            Err("expression: 1 = 'x': an integer is compared with text".to_string())
-        );
-        assert!(
-            checked("Amount + 'x' > 1")
-                .expect_err("arithmetic on text should be refused")
-                .contains("arithmetic")
-        );
-        assert!(checked("-'x' = A").is_err());
-        assert!(checked("A || B + 1 = 1").is_err());
-        assert!(
-            checked("Urgent > true")
-                .expect_err("an order of booleans should be refused")
-                .contains("no order")
-        );
-        assert!(
-            checked("A like 1")
-                .expect_err("like over an integer should be refused")
-                .contains("like reads text")
-        );
-        assert!(checked("A in ('x', 1)").is_err());
-        assert!(checked("coalesce(A, 1) = 'x'").is_err());
-        assert!(checked("coalesce(1, 'x') = A").is_err());
-        assert!(checked("a = 1 and (b = 'x' or 2 = true)").is_err());
+        for (text, says) in [
+            ("1 == \"x\"", "1 == \"x\": an integer meets text"),
+            ("x.A + \"x\" > 1", "arithmetic is over numbers, not text"),
+            ("-\"x\" == x.A", "arithmetic"),
+            ("x.A > 1 + 1.5", "an integer meets a decimal; write 1.0"),
+            ("x.Urgent > true", "no order"),
+            (
+                "x.A.starts_with(1)",
+                "starts_with reads text, not an integer",
+            ),
+            (
+                "(x.A + 1).contains(\"1\")",
+                "contains reads text, not an integer",
+            ),
+            ("matches!(x.A, \"x\" | 1)", "text meets an integer"),
+            ("x.A.unwrap_or(1) == \"x\"", "an integer meets text"),
+            ("x.A as bool == true", "a number is no boolean"),
+            ("(x.A + 1).parse::<f64>() == 1.0", "parse reads text"),
+            (
+                "x.a == 1 && (x.b == \"x\" || x.c + 2 == true)",
+                "meets a boolean",
+            ),
+        ] {
+            let refused = checked(text).expect_err("parts that cannot meet should be refused");
+            assert!(refused.contains(says), "{text}: {refused}");
+        }
+    }
+
+    #[test]
+    fn a_comparison_that_reads_nothing_is_refused() {
+        for text in [
+            "1 == 1",
+            "\"content:edi:UNH/2/1\" == \"ORDERS\"",
+            "matches!(1, 1 | 2)",
+            "\"x\".is_some()",
+        ] {
+            let refused = checked(text).expect_err("a constant comparison should be refused");
+            assert!(refused.contains("reads nothing"), "{text}: {refused}");
+        }
     }
 }

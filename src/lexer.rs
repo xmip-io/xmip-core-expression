@@ -1,84 +1,61 @@
-//! The tokens of an expression.
+//! The tokens of an expression, written as Rust writes them.
 //!
-//! SQL's quoting, because an expression sits inside a TOML string and reads
-//! as a WHERE clause does: text in single quotes, a quote doubled inside it
-//! (`'O''Brien'`); a name bare, or in double quotes when it holds what a bare
-//! name cannot (`"regex:OrderNo:^INV-(\d+)$"`), a double quote doubled. A
-//! bare name is a letter or `_` followed by letters, digits and `_`, and a
-//! run of `.`, `:`, `/` or `-` joins two of those, so `header:http.x-channel`
-//! is one name. That is why subtraction and division are written with space
-//! around them: `Amount - 1`, where `Amount-1` is a name.
+//! Text is in double quotes with Rust's escapes (`"say \"hi\""`), or raw, so
+//! a pattern's backslashes are written once (`r"^INV-(\d+)$"`,
+//! `r#"…"#` where it holds a quote). A number is digits, `_` between them
+//! where a person wants it (`1_000_000`), and a decimal has a point or an
+//! exponent (`1000.50`, `1e6`). A word is a letter or `_` followed by
+//! letters, digits and `_`, of any script.
 
 use std::fmt::{self, Write as _};
 
 use codec::char_reader::CharReader;
 use contract::ContractError;
 
+use super::gone;
+use super::value::Decimal;
+
 /// One token of an expression.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) enum Token {
-    /// A bare word: a keyword (`and`, `or`, `not`, `in`, `like`, `is`,
-    /// `null`, `exists`, `true`, `false`, `coalesce`, in any case) or a name.
+    /// A word: a root, a property, a method, `true`, `false`, `as`,
+    /// `matches` or `format`.
     Word(String),
-    /// A name in double quotes, quotes removed; never a keyword.
-    Quoted(String),
-    /// Text in single quotes, quotes removed.
+    /// Text, its quotes and escapes read.
     Text(String),
     /// Digits. Unsigned, so the parser can fold a minus into the smallest
     /// integer there is.
     Integer(u64),
-    Equal,
-    NotEqual,
-    Less,
-    LessOrEqual,
-    Greater,
-    GreaterOrEqual,
-    Plus,
-    Minus,
-    Star,
-    Slash,
-    Concat,
-    OpenParen,
-    CloseParen,
-    Comma,
+    Decimal(Decimal),
+    /// A sign, as it is written: one of [`SIGNS`].
+    Sign(&'static str),
 }
+
+/// Every sign, a longer one before the shorter it opens with.
+const SIGNS: [&str; 21] = [
+    "==", "!=", "<=", ">=", "&&", "||", "::", "<", ">", "!", "|", "+", "-", "*", "/", "(", ")",
+    "[", "]", ",", ".",
+];
 
 /// How a token reads in a sentence: as it is written.
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let symbol = match self {
-            Self::Word(word) => return write!(f, "'{word}'"),
-            Self::Quoted(name) => return write!(f, "\"{name}\""),
-            Self::Text(text) => return write!(f, "the text '{text}'"),
-            Self::Integer(number) => return write!(f, "{number}"),
-            Self::Equal => "=",
-            Self::NotEqual => "<>",
-            Self::Less => "<",
-            Self::LessOrEqual => "<=",
-            Self::Greater => ">",
-            Self::GreaterOrEqual => ">=",
-            Self::Plus => "+",
-            Self::Minus => "-",
-            Self::Star => "*",
-            Self::Slash => "/",
-            Self::Concat => "||",
-            Self::OpenParen => "(",
-            Self::CloseParen => ")",
-            Self::Comma => ",",
-        };
-        write!(f, "'{symbol}'")
+        match self {
+            Self::Word(word) => write!(f, "'{word}'"),
+            Self::Text(text) => write!(f, "the text {}", Quoted(text)),
+            Self::Integer(number) => write!(f, "{number}"),
+            Self::Decimal(number) => write!(f, "{number}"),
+            Self::Sign(sign) => write!(f, "'{sign}'"),
+        }
     }
 }
 
-/// What joins two word characters inside a bare name.
-pub(crate) const JOINERS: [char; 4] = ['.', ':', '/', '-'];
-
-/// Split `expression` into tokens. Whitespace is any Unicode whitespace, and
-/// a word may hold any letter.
+/// Split `expression` into tokens. Whitespace is any Unicode whitespace.
 ///
 /// # Errors
-/// A character that begins no token, an unterminated quote, a decimal, a
-/// number too large, or `==` and `!` alone, each named with its offset.
+/// A character that begins no token, an unterminated text, an escape Rust
+/// does not have, a number too large, or a sign of another language, each
+/// named with its offset and, for a sign, with the one there is.
 pub(crate) fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
     let mut reader = CharReader::new(expression);
     let mut tokens = Vec::new();
@@ -86,141 +63,219 @@ pub(crate) fn tokenize(expression: &str) -> Result<Vec<Token>, ContractError> {
         if reader.skip_whitespace() {
             continue;
         }
-        let at = reader.offset();
         let token = match first {
-            '=' if reader.starts_with("==") => {
-                return Err(error(format!(
-                    "'==' at {at} is not an operator; equality is '='"
-                )));
-            }
-            '!' if reader.eat_str("!=") => Token::NotEqual,
-            '<' if reader.eat_str("<>") => Token::NotEqual,
-            '<' if reader.eat_str("<=") => Token::LessOrEqual,
-            '>' if reader.eat_str(">=") => Token::GreaterOrEqual,
-            '|' if reader.eat_str("||") => Token::Concat,
-            '\'' => Token::Text(quoted(&mut reader, '\'')?),
-            '"' => name(&mut reader)?,
+            '"' => Token::Text(text(&mut reader)?),
+            'r' if matches!(reader.peek_nth(1), Some('"' | '#')) => Token::Text(raw(&mut reader)?),
             digit if digit.is_ascii_digit() => number(&mut reader)?,
             letter if letter.is_alphabetic() || letter == '_' => {
-                Token::Word(word(&mut reader).to_string())
+                Token::Word(reader.take_while(word_character).to_string())
             }
-            other => {
-                let token = symbol(other).ok_or_else(|| {
-                    error(format!("unexpected {other:?} at {at} in {expression:?}"))
-                })?;
-                reader.bump();
-                token
-            }
+            _ => sign(&mut reader, tokens.last())?,
         };
         tokens.push(token);
     }
     Ok(tokens)
 }
 
-fn symbol(character: char) -> Option<Token> {
-    Some(match character {
-        '=' => Token::Equal,
-        '<' => Token::Less,
-        '>' => Token::Greater,
-        '+' => Token::Plus,
-        '-' => Token::Minus,
-        '*' => Token::Star,
-        '/' => Token::Slash,
-        '(' => Token::OpenParen,
-        ')' => Token::CloseParen,
-        ',' => Token::Comma,
-        _ => return None,
-    })
+/// The sign here, or the refusal of one no expression has.
+fn sign(reader: &mut CharReader<'_>, before: Option<&Token>) -> Result<Token, ContractError> {
+    let at = reader.offset();
+    if reader.starts_with("<>") {
+        return Err(error(format!(
+            "'<>' at {at}: what is not equal is written !="
+        )));
+    }
+    if let Some(sign) = SIGNS.into_iter().find(|sign| reader.eat_str(sign)) {
+        return Ok(Token::Sign(sign));
+    }
+    let found = reader.peek().unwrap_or_default();
+    Err(error(match (found, before) {
+        ('=', _) => format!("'=' at {at}: what is equal is written =="),
+        ('\'', _) => format!("a single quote at {at}: text is in double quotes, \"Order\""),
+        ('&', _) => format!("'&' at {at}: both hold is written &&"),
+        (':', Some(Token::Word(prefix))) => format!(
+            "'{prefix}:' at {at} names nothing; what it reads is written {}",
+            gone::prefix(prefix)
+        ),
+        _ => format!("unexpected {found:?} at {at} in {}", Quoted(reader.text())),
+    }))
 }
 
-/// Whether `character` may stand inside a bare name on its own.
+/// Whether `character` may stand inside a word.
 pub(crate) fn word_character(character: char) -> bool {
     character.is_alphanumeric() || character == '_'
 }
 
-/// A bare word: word characters, and runs of joiners between two of them.
-fn word<'a>(reader: &mut CharReader<'a>) -> &'a str {
-    let start = reader.offset();
-    loop {
-        reader.take_while(word_character);
-        let joiners = reader.peek_while(|character| JOINERS.contains(&character));
-        let after = reader.rest()[joiners.len()..].chars().next();
-        if joiners.is_empty() || !after.is_some_and(word_character) {
-            return reader.since(start);
-        }
-        reader.eat_str(joiners);
-    }
+/// Whether `text` is one word, so a name may have it after a point.
+pub(crate) fn is_word(text: &str) -> bool {
+    text.starts_with(|first: char| first.is_alphabetic() || first == '_')
+        && text.chars().all(word_character)
 }
 
-/// Text written between its quote, the quote doubled inside it: what
-/// [`quoted`] reads back.
+/// Text as an expression writes it: raw where it holds a backslash, so a
+/// pattern reads as it is; else in double quotes with Rust's escapes. What
+/// [`text`] and [`raw`] read back.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Quoted<'a>(pub(crate) &'a str, pub(crate) char);
+pub(crate) struct Quoted<'a>(pub(crate) &'a str);
 
 impl fmt::Display for Quoted<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let Self(text, quote) = *self;
-        f.write_char(quote)?;
-        for (index, piece) in text.split(quote).enumerate() {
-            if index > 0 {
-                f.write_char(quote)?;
-                f.write_char(quote)?;
-            }
-            f.write_str(piece)?;
+        let text = self.0;
+        if text.contains('\\') && !text.chars().any(char::is_control) {
+            // One more than the longest run of `#` after a quote in it.
+            let hashes = text
+                .split('"')
+                .skip(1)
+                .map(|after| after.len() - after.trim_start_matches('#').len() + 1)
+                .max()
+                .unwrap_or_default();
+            let hashes = "#".repeat(hashes);
+            return write!(f, "r{hashes}\"{text}\"{hashes}");
         }
-        f.write_char(quote)
+        f.write_char('"')?;
+        for character in text.chars() {
+            match character {
+                '"' | '\\' => write!(f, "\\{character}")?,
+                '\n' => f.write_str("\\n")?,
+                '\r' => f.write_str("\\r")?,
+                '\t' => f.write_str("\\t")?,
+                '\0' => f.write_str("\\0")?,
+                control if control.is_control() => {
+                    write!(f, "\\u{{{:x}}}", u32::from(control))?;
+                }
+                other => f.write_char(other)?,
+            }
+        }
+        f.write_char('"')
     }
 }
 
-/// Text between `quote`s, a doubled quote standing for one.
-fn quoted(reader: &mut CharReader<'_>, quote: char) -> Result<String, ContractError> {
+fn unterminated(reader: &CharReader<'_>, start: usize) -> ContractError {
+    error(format!(
+        "unterminated text at {start}: {}",
+        reader.since(start)
+    ))
+}
+
+/// Text in double quotes, its escapes read.
+fn text(reader: &mut CharReader<'_>) -> Result<String, ContractError> {
     let start = reader.offset();
     reader.bump();
     let mut text = String::new();
     while let Some(character) = reader.bump() {
-        if character != quote {
-            text.push(character);
-        } else if reader.eat(quote) {
-            text.push(quote);
-        } else {
-            return Ok(text);
+        match character {
+            '"' => return Ok(text),
+            '\\' => text.push(escaped(reader)?),
+            other => text.push(other),
         }
     }
-    Err(error(format!(
-        "unterminated quote at {start}: {}",
-        reader.since(start)
-    )))
+    Err(unterminated(reader, start))
 }
 
-fn name(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
-    let at = reader.offset();
-    let name = quoted(reader, '"')?;
-    if name.is_empty() {
-        return Err(error(format!("an empty name at {at}")));
+/// The character an escape stands for, its backslash taken.
+fn escaped(reader: &mut CharReader<'_>) -> Result<char, ContractError> {
+    let at = reader.offset().saturating_sub(1);
+    let digits = |digits: &str| {
+        u32::from_str_radix(digits, 16)
+            .ok()
+            .and_then(char::from_u32)
+    };
+    let read = match reader.bump() {
+        Some('n') => Some('\n'),
+        Some('r') => Some('\r'),
+        Some('t') => Some('\t'),
+        Some('0') => Some('\0'),
+        Some(itself @ ('"' | '\'' | '\\')) => Some(itself),
+        Some('x') => {
+            let start = reader.offset();
+            reader.bump();
+            reader.bump();
+            digits(reader.since(start)).filter(char::is_ascii)
+        }
+        Some('u') if reader.eat('{') => {
+            let found = reader.take_while(|character| character.is_ascii_hexdigit());
+            digits(found).filter(|_| reader.eat('}'))
+        }
+        _ => None,
+    };
+    read.ok_or_else(|| {
+        error(format!(
+            "{} at {at} is no escape Rust has; a backslash itself is \\\\, or the text is raw: \
+             r\"…\"",
+            reader.since(at)
+        ))
+    })
+}
+
+/// Raw text: `r"…"`, or with as many `#` on each side as it needs.
+fn raw(reader: &mut CharReader<'_>) -> Result<String, ContractError> {
+    let start = reader.offset();
+    reader.bump();
+    let hashes = reader.take_while(|character| character == '#');
+    if !reader.eat('"') {
+        return Err(error(format!(
+            "{} at {start}: raw text is r\"…\"",
+            reader.since(start)
+        )));
     }
-    Ok(Token::Quoted(name))
+    let end = ["\"", hashes].concat();
+    let from = reader.offset();
+    if !reader.skip_past(&end) {
+        return Err(unterminated(reader, start));
+    }
+    let read = reader.since(from);
+    Ok(read.strip_suffix(&end).unwrap_or(read).to_string())
 }
 
-/// Digits; a point after them is a decimal, which an expression does not
-/// have.
+/// Digits, and a decimal where a point with digits after it or an exponent
+/// follows.
 #[expect(
     clippy::map_err_ignore,
     reason = "digits fail to parse only past the integer, which the refusal says"
 )]
 fn number(reader: &mut CharReader<'_>) -> Result<Token, ContractError> {
     let at = reader.offset();
-    let digits = reader.take_while(|character| character.is_ascii_digit());
+    let digit = |character: char| character.is_ascii_digit() || character == '_';
+    reader.take_while(digit);
+    let mut decimal = false;
     if reader.peek() == Some('.') && reader.peek_nth(1).is_some_and(|c| c.is_ascii_digit()) {
-        let fraction = reader.take_while(|c| c == '.' || c.is_ascii_digit());
+        decimal = true;
+        reader.bump();
+        reader.take_while(digit);
+    }
+    if matches!(reader.peek(), Some('e' | 'E')) {
+        let sign = usize::from(matches!(reader.peek_nth(1), Some('+' | '-')));
+        if reader
+            .peek_nth(1 + sign)
+            .is_some_and(|c| c.is_ascii_digit())
+        {
+            decimal = true;
+            for _ in 0..=sign {
+                reader.bump();
+            }
+            reader.take_while(digit);
+        }
+    }
+    let written = reader.since(at);
+    if reader.peek().is_some_and(word_character) {
+        reader.take_while(word_character);
         return Err(error(format!(
-            "{digits}{fraction} at {at} is a decimal, and an expression has integers, \
-             text and booleans only"
+            "{} at {at} is no number, and a name begins with a letter",
+            reader.since(at)
         )));
     }
-    digits
-        .parse()
-        .map(Token::Integer)
-        .map_err(|_| error(format!("{digits} at {at} is too large for an integer")))
+    let digits = written.replace('_', "");
+    let too_large = |kind: &str| error(format!("{written} at {at} is too large for {kind}"));
+    if decimal {
+        Decimal::read(&digits)
+            .map(Token::Decimal)
+            .ok_or_else(|| too_large("a decimal"))
+    } else {
+        digits
+            .parse()
+            .map(Token::Integer)
+            .map_err(|_| too_large("an integer"))
+    }
 }
 
 /// A refusal in the language's name.
@@ -229,126 +284,4 @@ pub(crate) fn error(message: impl fmt::Display) -> ContractError {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const LEXED: &str = "every character should begin a token";
-
-    fn word_token(text: &str) -> Token {
-        Token::Word(text.into())
-    }
-
-    #[test]
-    fn tokenizes_every_kind() {
-        let tokens = tokenize(
-            "MessageType = 'O''Brien' and not Amount >= 12 or \"a b\" <> x || y \
-             + 1 - 2 * 3 / 4 < 5 <= 6 > 7 != (8, 9)",
-        )
-        .expect(LEXED);
-        assert_eq!(
-            tokens,
-            vec![
-                word_token("MessageType"),
-                Token::Equal,
-                Token::Text("O'Brien".into()),
-                word_token("and"),
-                word_token("not"),
-                word_token("Amount"),
-                Token::GreaterOrEqual,
-                Token::Integer(12),
-                word_token("or"),
-                Token::Quoted("a b".into()),
-                Token::NotEqual,
-                word_token("x"),
-                Token::Concat,
-                word_token("y"),
-                Token::Plus,
-                Token::Integer(1),
-                Token::Minus,
-                Token::Integer(2),
-                Token::Star,
-                Token::Integer(3),
-                Token::Slash,
-                Token::Integer(4),
-                Token::Less,
-                Token::Integer(5),
-                Token::LessOrEqual,
-                Token::Integer(6),
-                Token::Greater,
-                Token::Integer(7),
-                Token::NotEqual,
-                Token::OpenParen,
-                Token::Integer(8),
-                Token::Comma,
-                Token::Integer(9),
-                Token::CloseParen,
-            ]
-        );
-    }
-
-    #[test]
-    fn a_joiner_between_two_word_characters_is_part_of_the_name() {
-        assert_eq!(
-            tokenize("a- b.")
-                .expect_err("a point alone should be refused")
-                .message,
-            "expression: unexpected '.' at 4 in \"a- b.\""
-        );
-        assert_eq!(
-            tokenize("header:http.x-channel content:/order/id Amount-1 Amount - 1 a -1")
-                .expect(LEXED),
-            vec![
-                word_token("header:http.x-channel"),
-                word_token("content:/order/id"),
-                word_token("Amount-1"),
-                word_token("Amount"),
-                Token::Minus,
-                Token::Integer(1),
-                word_token("a"),
-                Token::Minus,
-                Token::Integer(1),
-            ]
-        );
-    }
-
-    #[test]
-    fn refuses_what_begins_no_token_and_says_where() {
-        let stray = tokenize("a. b").expect_err("a point alone should be refused");
-        assert!(stray.message.contains("'.' at 1"), "{}", stray.message);
-        assert!(tokenize("'open").is_err());
-        assert!(tokenize("\"open").is_err());
-        assert!(tokenize("\"\" = 1").is_err());
-        assert!(tokenize("a ! 1").is_err());
-        assert!(tokenize("a | b").is_err());
-        let decimal = tokenize("Amount > 12.5").expect_err("a decimal should be refused");
-        assert!(
-            decimal.message.contains("12.5 at 9 is a decimal"),
-            "{}",
-            decimal.message
-        );
-        let equal = tokenize("a == 1").expect_err("== should be refused");
-        assert!(
-            equal.message.contains("equality is '='"),
-            "{}",
-            equal.message
-        );
-        assert!(tokenize("99999999999999999999").is_err());
-    }
-
-    #[test]
-    fn multibyte_whitespace_and_letters_lex_without_panic() {
-        let tokens =
-            tokenize("naïve\u{a0}=\u{3000}'Zoë 名前'\u{2003}and\u{a0}größer").expect(LEXED);
-        assert_eq!(
-            tokens,
-            vec![
-                word_token("naïve"),
-                Token::Equal,
-                Token::Text("Zoë 名前".into()),
-                word_token("and"),
-                word_token("größer"),
-            ]
-        );
-        assert!(tokenize("a = 1\u{a0}€").is_err());
-    }
-}
+mod tests;

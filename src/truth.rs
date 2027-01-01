@@ -1,9 +1,9 @@
-//! A condition decided over one set of names, in SQL's three truths.
+//! A condition decided over one set of names, in three truths.
 //!
 //! *True*, *false* with the reason it failed, or *unknown* with the reason a
-//! value was not there — never a silent false. `and` is false when any part
-//! is false and unknown when none is false but one is unknown; `or` is true
-//! when any part is true; `not` of unknown is unknown. So `not Amount > 1000`
+//! value was not there — never a silent false. `&&` is false when any part is
+//! false and unknown when none is false but one is unknown; `||` is true when
+//! any part is true; `!` of unknown is unknown. So `!(message.Amount > 1000)`
 //! does not hold for a Message without an Amount: nothing said it was not
 //! over 1000. Only *true* matches.
 //!
@@ -13,9 +13,11 @@
 use std::cmp::Ordering;
 
 use super::Names;
-use super::condition::{Comparison, Condition};
-use super::operand::{Listed, Operand};
-use super::reading::{Settled, like, read};
+use super::condition::{Alternatives, Comparison, Condition, Place};
+use super::name::Name;
+use super::operand::Operand;
+use super::reading::{Reading, Settled, read};
+use super::value::Value;
 
 /// What a condition decided, with the reason when it did not hold.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,11 +58,11 @@ impl Truth {
 struct Quiet<'a>(&'a dyn Names);
 
 impl Names for Quiet<'_> {
-    fn value(&self, name: &str) -> Option<&str> {
+    fn value(&self, name: &Name) -> Option<&str> {
         self.0.value(name)
     }
 
-    fn several(&self, name: &str) -> Vec<&str> {
+    fn several(&self, name: &Name) -> Vec<&str> {
         self.0.several(name)
     }
 
@@ -68,7 +70,7 @@ impl Names for Quiet<'_> {
         self.0.holds_several()
     }
 
-    fn absent(&self, _: &str) -> String {
+    fn absent(&self, _: &Name) -> String {
         String::new()
     }
 }
@@ -89,7 +91,7 @@ impl Condition {
     }
 
     /// Decide, writing the reason a part did not hold only when `explain`
-    /// asks for it: under `not`, and inside an `or` that holds, a reason
+    /// asks for it: under `!`, and inside an `||` that holds, a reason
     /// would be written only to be thrown away.
     fn decide(&self, names: &dyn Names, explain: bool) -> Truth {
         match self {
@@ -110,7 +112,7 @@ impl Condition {
     }
 
     /// Decide one comparison, each of its names having one value. A group
-    /// or `not` holds conditions and is decided by them.
+    /// or `!` holds conditions and is decided by them.
     pub(crate) fn compare(&self, names: &dyn Names, explain: bool) -> Truth {
         match self {
             Self::All(_) | Self::Any(_) | Self::Not(_) => self.decide(names, explain),
@@ -121,36 +123,25 @@ impl Condition {
             } => compare(names, left, right, |settled| {
                 compared(left, *comparison, settled, explain)
             }),
-            Self::Like {
-                value,
-                pattern,
-                negated,
-                escape,
-            } => match (read(value, names), read(pattern, names)) {
+            Self::Holds { value, place, part } => match (read(value, names), read(part, names)) {
                 (Err(why), _) | (_, Err(why)) => Truth::Unknown(why),
-                (Ok(text), Ok(pattern)) => match like(&text.text(), &pattern.text(), *escape) {
-                    Err(why) => Truth::Unknown(why),
-                    Ok(matched) if matched == *negated => {
-                        let word = if *negated {
-                            "which is like"
-                        } else {
-                            "which is not like"
-                        };
-                        Truth::False(why(explain, || {
-                            format!("{value} is {}, {word} {}", text.show(), pattern.show())
-                        }))
-                    }
-                    Ok(_) => Truth::True,
-                },
+                (Ok(text), Ok(part)) if place.finds(&text.text(), &part.text()) => Truth::True,
+                (Ok(text), Ok(part)) => Truth::False(why(explain, || {
+                    let says = match place {
+                        Place::Start => "does not start with",
+                        Place::End => "does not end with",
+                        Place::Anywhere => "does not contain",
+                    };
+                    format!("{value} is {}, which {says} {}", text.show(), part.show())
+                })),
             },
-            Self::In {
-                value,
-                list,
-                negated,
-            } => within(names, value, list, *negated, explain),
-            Self::Exists(value) => match read(value, names) {
-                Ok(_) => Truth::True,
-                Err(why) => Truth::False(why),
+            Self::Matches { value, list } => within(names, value, list, explain),
+            Self::Present { value, some } => match (read(value, names), some) {
+                (Ok(_), true) | (Err(_), false) => Truth::True,
+                (Err(missing), true) => Truth::False(missing),
+                (Ok(there), false) => {
+                    Truth::False(why(explain, || format!("{value} is {}", there.show())))
+                }
             },
         }
     }
@@ -242,204 +233,31 @@ fn compared(left: &Operand, comparison: Comparison, settled: &Settled<'_>, expla
     })
 }
 
-/// `in`: equal to one of the list. Unknown when none is equal and one of
-/// them could not be read, as SQL has it.
-fn within(
-    names: &dyn Names,
-    value: &Operand,
-    list: &[Operand],
-    negated: bool,
-    explain: bool,
-) -> Truth {
+/// `matches!`: equal to one of the list. Unknown when none is equal and one
+/// of them could not be compared.
+fn within(names: &dyn Names, value: &Operand, list: &[Value], explain: bool) -> Truth {
     let reading = match read(value, names) {
         Ok(reading) => reading,
         Err(why) => return Truth::Unknown(why),
     };
     let mut unknown = None;
-    let mut found = false;
     for item in list {
-        match read(item, names).and_then(|item| reading.clone().settle(item)) {
-            Ok(settled) if settled.order() == Ordering::Equal => {
-                found = true;
-                break;
-            }
+        match reading.clone().settle(Reading::of(item)) {
+            Ok(settled) if settled.order() == Ordering::Equal => return Truth::True,
             Ok(_) => {}
             Err(why) => {
                 unknown.get_or_insert(why);
             }
         }
     }
-    if !found && let Some(why) = unknown {
+    if let Some(why) = unknown {
         return Truth::Unknown(why);
     }
-    if found != negated {
-        return Truth::True;
-    }
-    if !explain {
-        return Truth::False(String::new());
-    }
-    let word = if negated { "in" } else { "not in" };
-    Truth::False(format!(
-        "{value} is {}, which is {word} ({})",
-        reading.show(),
-        Listed(list)
-    ))
+    Truth::False(why(explain, || {
+        let one_of = Alternatives(list);
+        format!("{value} is {}, which is none of {one_of}", reading.show())
+    }))
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::parser::condition;
-    use std::collections::BTreeMap;
-
-    struct Promoted(BTreeMap<&'static str, &'static str>);
-
-    impl Names for Promoted {
-        fn value(&self, name: &str) -> Option<&str> {
-            self.0.get(name).copied()
-        }
-
-        fn absent(&self, name: &str) -> String {
-            format!("nothing promoted {name}")
-        }
-    }
-
-    fn orders() -> Promoted {
-        Promoted(BTreeMap::from([
-            ("MessageType", "Order"),
-            ("Amount", "1500"),
-            ("Customer", "EU-0042"),
-            ("Urgent", "true"),
-            ("header:http.x-channel", "web"),
-        ]))
-    }
-
-    fn truth(text: &str) -> Truth {
-        condition(text)
-            .expect("the condition should parse")
-            .evaluate(&orders())
-    }
-
-    #[test]
-    fn the_research_filter_decides_with_its_reasons() {
-        let filter =
-            "MessageType = 'Order' and not Amount > 1000 and header:http.x-channel = 'web'";
-        assert_eq!(
-            truth(filter),
-            Truth::False("Amount > 1000 holds".to_string())
-        );
-        assert!(truth(&filter.replace("1000", "2000")).holds());
-    }
-
-    #[test]
-    fn every_comparison_says_why_it_failed() {
-        for (text, why) in [
-            (
-                "MessageType = 'Invoice'",
-                "MessageType is 'Order', not 'Invoice'",
-            ),
-            ("MessageType <> 'Order'", "MessageType is 'Order'"),
-            ("Amount < 900", "Amount is 1500, which is not under 900"),
-            ("Amount <= 900", "Amount is 1500, which is over 900"),
-            ("Amount > 2000", "Amount is 1500, which is not over 2000"),
-            ("Amount >= 2000", "Amount is 1500, which is under 2000"),
-            (
-                "Customer like 'US%'",
-                "Customer is 'EU-0042', which is not like 'US%'",
-            ),
-            (
-                "Customer not like 'EU%'",
-                "Customer is 'EU-0042', which is like 'EU%'",
-            ),
-            (
-                "Amount in (1, 2)",
-                "Amount is '1500', which is not in (1, 2)",
-            ),
-            (
-                "Amount not in (1500)",
-                "Amount is '1500', which is in (1500)",
-            ),
-            ("exists Region", "nothing promoted Region"),
-        ] {
-            assert_eq!(truth(text), Truth::False(why.to_string()), "{text}");
-        }
-    }
-
-    #[test]
-    fn the_literal_s_kind_is_the_kind_read() {
-        // "1500" read as an integer is over 900; read as text it is not.
-        assert!(truth("Amount > 900").holds());
-        assert!(!truth("Amount > '900'").holds());
-        assert!(truth("Urgent = true and Customer like 'EU-00_2'").holds());
-        assert!(!truth(r"Customer like 'EU-00\_2' escape '\'").holds());
-        assert!(truth(r"Customer not like 'EU\_%' escape '\'").holds());
-        assert!(!truth(r"Customer like 'EU-!%' escape '!'").holds());
-        assert_eq!(
-            truth(r"MessageType like Customer escape '-'"),
-            Truth::Unknown(
-                "'-' escapes nothing where it stands in 'EU-0042': it escapes %, _ or itself"
-                    .to_string()
-            ),
-            "a pattern read off a name is checked as it is read"
-        );
-        assert!(truth("Amount in (1500, 7) and MessageType not in ('Invoice')").holds());
-        assert!(truth("Amount + 500 = 2000 and Customer || '!' = 'EU-0042!'").holds());
-    }
-
-    #[test]
-    fn a_missing_value_is_unknown_never_a_silent_false() {
-        let unknown = |why: &str| Truth::Unknown(why.to_string());
-        assert_eq!(truth("Region = 'SE'"), unknown("nothing promoted Region"));
-        assert_eq!(
-            truth("not Region = 'SE'"),
-            unknown("nothing promoted Region")
-        );
-        assert_eq!(truth("Region <> 'SE'"), unknown("nothing promoted Region"));
-        assert_eq!(
-            truth("Customer > 5"),
-            unknown("Customer is 'EU-0042', which is not an integer")
-        );
-        assert_eq!(
-            truth("MessageType = 'Order' and Region = 'SE'"),
-            unknown("nothing promoted Region")
-        );
-        assert_eq!(
-            truth("MessageType = 'Invoice' and Region = 'SE'"),
-            Truth::False("MessageType is 'Order', not 'Invoice'".to_string())
-        );
-        assert!(truth("MessageType = 'Order' or Region = 'SE'").holds());
-        assert_eq!(
-            truth("MessageType = 'Invoice' or Region = 'SE'"),
-            unknown("MessageType is 'Order', not 'Invoice'; and nothing promoted Region")
-        );
-        assert_eq!(
-            truth("Region in ('SE')"),
-            unknown("nothing promoted Region")
-        );
-        assert_eq!(
-            truth("Amount in (7, Limit)"),
-            unknown("nothing promoted Limit")
-        );
-        assert!(truth("Amount in (1500, Limit)").holds());
-        assert_eq!(
-            truth("Amount not in (7, Limit)"),
-            unknown("nothing promoted Limit")
-        );
-        assert!(truth("not (Region = 'SE' or MessageType = 'Order') or true").holds());
-        assert_eq!(
-            truth("not (Region = 'SE' and MessageType = 'Order')"),
-            unknown("nothing promoted Region")
-        );
-        assert!(truth("not exists Region and coalesce(Region, 'EU') = 'EU'").holds());
-    }
-
-    #[test]
-    fn true_takes_everything_and_false_nothing() {
-        assert!(truth("true").holds());
-        assert_eq!(
-            truth("false"),
-            Truth::False("no condition was given".to_string())
-        );
-        assert_eq!(truth("not true"), Truth::False("true holds".to_string()));
-    }
-}
+mod tests;
